@@ -894,7 +894,14 @@ class Reader:
 
     def config(self):
         if self._config is None:
-            self._config = json.loads(self._read_text("config.json"))
+            try:
+                payload = self._read_text("config.json")
+            except FileNotFoundError:
+                link = self.root / "config.json"
+                if self.kind != "dir" or self.root.name != "plattli" or not link.is_symlink():
+                    raise
+                payload = (self.root.parent / "config.json").read_text(encoding="utf-8")
+            self._config = json.loads(payload)
         return self._config
 
     def when_exported(self):

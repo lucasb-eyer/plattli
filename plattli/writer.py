@@ -252,6 +252,12 @@ def _fsync_dir(path):
         os.close(fd)
 
 
+def _config_link_target(target, run_root, link_dir):
+    if target.is_relative_to(run_root.resolve()):
+        return os.path.relpath(target, link_dir)
+    return target
+
+
 def _write_config(run_root, path, config):
     run_name = _run_name_for_root(run_root)
     if config is None:
@@ -269,7 +275,7 @@ def _write_config(run_root, path, config):
             tmp_path = path.with_name(path.name + ".tmp")
             if tmp_path.exists() or tmp_path.is_symlink():
                 tmp_path.unlink()
-            tmp_path.symlink_to(target)
+            tmp_path.symlink_to(_config_link_target(target, run_root, path.parent.resolve()))
             tmp_path.replace(path)
             _fsync_dir(path.parent)
             return

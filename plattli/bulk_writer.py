@@ -21,6 +21,7 @@ from .writer import (
     _archive_member_path,
     _choose_indices,
     _coerce_step,
+    _config_link_target,
     _coerce_stored_value,
     _merge_metrics,
     _prepare_config,
@@ -262,7 +263,7 @@ class BulkWriter:
             if zip or config_target.is_relative_to(self.root.resolve()):
                 config_payload = config_target.read_bytes()
             else:
-                config_link = config_target
+                config_link = _config_link_target(config_target, self.run_root, self.run_root.resolve() / self.root.name)
 
         if self.root.exists() and not self.root.is_dir():
             raise RuntimeError(f"expected {self.root} to be a directory for run {self.run_root.name}")
