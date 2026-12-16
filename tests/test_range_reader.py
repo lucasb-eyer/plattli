@@ -1,4 +1,5 @@
 import json
+import os
 import struct
 import tempfile
 import unittest
@@ -279,6 +280,43 @@ class TestRangeReader(unittest.TestCase):
                     self.assertTrue(promoted)
                     self.assertEqual(steps.tolist(), [0, 1, 2, 10])
                     self.assertEqual(values.tolist(), [0, 1, 2, 3])
+
+    def test_open_inline_count_reuses_one_probe_per_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "plattli.json").write_text(json.dumps({"loss": {"dtype": "f32", "indices": [{"start": 0, "step": 1}]}}))
+            values = root / "loss.f32"
+            np.arange(3, dtype=np.float32).tofile(values)
+            (root / "hot.jsonl").write_text('{"step":3,"loss":3}\n')
+            for exclude in (False, True):
+                with self.subTest(exclude_hot=exclude), plattli.Reader(root, exclude_hot=exclude) as reader:
+                    with mock.patch.object(Path, "stat", autospec=True, side_effect=Path.stat) as stat, \
+                            mock.patch("plattli.reader.json.load", wraps=json.load) as load:
+                        self.assertEqual(reader.metric("loss", idx=-1), (2, 2) if exclude else (3, 3))
+                        self.assertEqual(stat.call_args_list.count(mock.call(values)), 1)
+                        self.assertEqual(load.call_count, 1 if exclude else 2)
+            with plattli.Reader(root, exclude_hot=True) as reader:
+                self.assertEqual(reader.metric("loss", idx=-1), (2, 2))
+                with values.open("ab") as fh:
+                    np.asarray([3], dtype=np.float32).tofile(fh)
+                self.assertEqual(reader.metric("loss", idx=-1), (3, 3))
+
+    def test_open_inline_count_detects_same_size_manifest_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "plattli.json"
+            spec = {"loss": {"dtype": "f32", "indices": [{"start": 0, "step": 1}]}}
+            manifest.write_text(json.dumps(spec))
+            np.arange(3, dtype=np.float32).tofile(root / "loss.f32")
+            with plattli.Reader(root, exclude_hot=True) as reader:
+                reader.manifest()
+                spec["loss"]["indices"][0]["step"] = 2
+                replacement = root / "replacement"
+                replacement.write_text(json.dumps(spec))
+                stamp = manifest.stat().st_mtime_ns
+                os.utime(replacement, ns=(stamp, stamp))
+                replacement.replace(manifest)
+                self.assertEqual(reader.metric("loss", idx=-1), (4, 2))
 
     def test_many_inline_open_columns_share_manifest_validation(self):
         with tempfile.TemporaryDirectory() as tmp:

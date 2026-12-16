@@ -323,7 +323,7 @@ class Reader:
                 # An inline open tail can become a closed prefix or spill to a
                 # sidecar while values grow. Check metadata after capturing count.
                 # Reuse unchanged manifests across columns without reparsing JSON.
-                latest = self._latest_inline_manifest().get(name, {})
+                latest = self._read_manifest(reuse=True).get(name, {})
                 if (latest.get("indices") != indices_spec
                         or latest.get("dtype") != self._manifest[name].get("dtype")
                         or latest.get("values") != self._manifest[name].get("values")):
@@ -331,11 +331,16 @@ class Reader:
             self._inline_counts[name] = count
         return self._inline_counts[name]
 
-    def _latest_inline_manifest(self):
+    def _read_manifest(self, *, reuse=False):
+        if self.kind == "zip":
+            return json.loads(self._read_text("plattli.json"))
+        # Always reopen for close-to-open consistency on network filesystems.
+        # Only inline count checks can reuse a previous parse. The initial read
+        # and storage transition checks still read the manifest unconditionally.
         with (self.root / "plattli.json").open("rb") as fh:
             info = os.fstat(fh.fileno())
-            stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
-            if self._inline_manifest is None or self._inline_manifest[0] != stamp:
+            stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+            if not reuse or self._inline_manifest is None or self._inline_manifest[0] != stamp:
                 self._inline_manifest = stamp, json.load(fh)
         return self._inline_manifest[1]
 
@@ -757,6 +762,9 @@ class Reader:
         raise RuntimeError(f"invalid indices spec for {name} in run {self._run_name}: {indices_spec}")
 
     def _values_count(self, name, spec):
+        # The inline tail already sampled the value file in this read.
+        if name in self._inline_counts:
+            return self._inline_counts[name]
         if spec.get("values") == "sequence":
             spec = self._value_snapshot(name, spec)
         sequence = spec.get("values")
@@ -784,7 +792,7 @@ class Reader:
     def _ensure_manifest(self):
         if self._manifest is not None:
             return
-        manifest = json.loads(self._read_text("plattli.json"))
+        manifest = self._read_manifest()
         self._run_rows = manifest.pop("run_rows", None)
         self._when_exported = manifest.pop("when_exported", None)
         _validate_metric_names(manifest, self._run_name)
@@ -819,7 +827,7 @@ class Reader:
         An empty index spec can also become obsolete when hot rows move to columns.
         Ordinary appended rows still follow the explicit refresh() contract.
         """
-        latest = json.loads(self._read_text("plattli.json"))
+        latest = self._read_manifest()
         for name in names:
             spec = latest.get(name)
             cached = self._manifest.get(name, {})

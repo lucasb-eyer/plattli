@@ -219,7 +219,7 @@ class TestValueReader(unittest.TestCase):
                     self.assertEqual(reader.metric_values("value").tolist(), [start + i * step for i in range(3)])
                     with (root / "value.indices").open("ab") as fh:
                         np.asarray([6, 8], dtype=np.uint32).tofile(fh)
-                    with mock.patch.object(reader, "_latest_inline_manifest", side_effect=AssertionError("probed manifest")):
+                    with mock.patch.object(reader, "_read_manifest", side_effect=AssertionError("probed manifest")):
                         self.assertEqual(reader.metric_values("value").tolist(), [start + i * step for i in range(5)])
                         self.assertEqual(reader.metric("value", idx=-1), (8, start + 4 * step))
 

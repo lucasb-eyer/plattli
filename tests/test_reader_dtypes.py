@@ -624,14 +624,14 @@ class TestReaderDtypes(unittest.TestCase):
         path = self.make_run({"value": ("u8", [0], [100])}, hot=[{"step": 1, "value": 200}])
         with plattli.Reader(path) as reader:
             reader.manifest()
-            with mock.patch.object(reader, "_read_text", wraps=reader._read_text) as read:
+            with mock.patch.object(reader, "_read_manifest", wraps=reader._read_manifest) as read:
                 self.assertEqual(reader.metric_values("value").tolist(), [100, 200])
                 self.assertEqual(reader.metric_values("value").tolist(), [100, 200])
                 self.assertEqual(read.call_count, 1)
         (path / "hot.jsonl").unlink()
         with plattli.Reader(path) as reader:
             reader.manifest()
-            with mock.patch.object(reader, "_read_text", side_effect=AssertionError("unexpected manifest read")):
+            with mock.patch.object(reader, "_read_manifest", side_effect=AssertionError("unexpected manifest read")):
                 self.assertEqual(reader.metric_values("value").tolist(), [100])
                 self.assertEqual(reader.metric("value", idx=0)[1], 100)
 
