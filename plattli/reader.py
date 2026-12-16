@@ -604,7 +604,9 @@ class Reader:
         with fh:
             def value_at(pos):
                 fh.seek(pos * itemsize)
-                return _decode_numeric(fh.read(itemsize), dtype)[0]
+                value = _decode_numeric(fh.read(itemsize), dtype)[0]
+                # NumPy 1.x can round uint64 comparisons with Python ints through float64.
+                return int(value) if dtype == "u64" else value
             return self._monotonic_chunks(value_at, direction, vstart, vstop, count)
 
     def _monotonic_chunks(self, value_at, direction, vstart, vstop, count):
