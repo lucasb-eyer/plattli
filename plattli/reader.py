@@ -875,8 +875,8 @@ class Reader:
         return self._hot_has_file
 
     def _missing_columnar_is_empty(self):
-        """A live manifest may advertise a metric before its first compaction."""
-        return self.exclude_hot or self._ensure_hot()
+        """Only a live manifest may precede the first compacted values."""
+        return self._run_rows is None and (self.exclude_hot or self._ensure_hot())
 
     def _metric_spec(self, name, allow_hot=False):
         self._ensure_manifest()

@@ -967,25 +967,39 @@ class TestReader(unittest.TestCase):
 
     def test_reader_missing_files_fail_loud(self):
         with tempfile.TemporaryDirectory() as tmp:
-            run_root = Path(tmp) / "run"
-            plattli_root = run_root / "plattli"
-            w = plattli.DirectWriter(run_root, write_threads=0)
-            w.write(loss=1.0, note="ok")
-            w.end_step()
+            root = Path(tmp) / "plattli"
+            w = plattli.DirectWriter(tmp, write_threads=0)
+            for value in (1.0, 4.0, 9.0):
+                w.write(loss=value, note="ok", text="hello")
+                w.end_step()
             w.finish(optimize=False, zip=False)
 
-            # A raw value column must fail when its file is lost.
-            manifest_path = plattli_root / "plattli.json"
-            manifest = json.loads(manifest_path.read_text())
-            manifest["loss"].pop("values")
-            manifest_path.write_text(json.dumps(manifest))
-            (plattli_root / "note.indices").unlink()
+            (root / "loss.f32").unlink()
+            (root / "note.indices").unlink()
+            (root / "text.jsonl").unlink()
+            for exclude_hot in (False, True):
+                with self.subTest(exclude_hot=exclude_hot), plattli.Reader(tmp, exclude_hot=exclude_hot) as r:
+                    with self.assertRaisesRegex(FileNotFoundError, "missing values file for loss"):
+                        r.metric_value_bytes("loss")
+                    with self.assertRaisesRegex(FileNotFoundError, "missing values file for loss"):
+                        r.metric_values("loss")
+                    with self.assertRaisesRegex(FileNotFoundError, "missing indices file for note"):
+                        r.metric_indices("note")
+                    with self.assertRaisesRegex(FileNotFoundError, "missing values file for text"):
+                        r.metric("text")
 
-            with plattli.Reader(run_root) as r:
-                with self.assertRaises(FileNotFoundError):
-                    r.metric_values("loss")
-                with self.assertRaises(FileNotFoundError):
-                    r.metric_indices("note")
+    def test_reader_exclude_hot_during_first_compaction(self):
+        # Compaction can publish the manifest before the first values land.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "plattli.json").write_text(json.dumps({
+                "loss": {"indices": [{"start": 0, "step": 1}], "dtype": "f32"},
+            }))
+            (root / "hot.compacting.jsonl").write_text('{"step":0,"loss":1}\n')
+            with plattli.Reader(root, exclude_hot=True) as r:
+                self.assertEqual(r.metric_value_bytes("loss"), ("f32", b""))
+            with plattli.Reader(root) as r:
+                self.assertEqual(r.metric("loss", idx=-1), (0, 1.0))
 
     def test_reader_rows_mismatch_indices_uses_last_step(self):
         with tempfile.TemporaryDirectory() as tmp:
