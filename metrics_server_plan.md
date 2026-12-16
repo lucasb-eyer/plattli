@@ -1,18 +1,18 @@
 # Plättli metrics server and Python client
 
-Revised 2026-12-16 against Plättli `248df0d` and Flättlibrettli `d2d8e1b`. The APIs below are proposals. The regression table records the six existing FBI fixes.
+Revised 2026-12-16 against Plättli `1c27631` and Flättlibrettli `d2d8e1b`. The APIs below are proposals. The regression table records the six existing FBI fixes.
 
 **The first release should let a dashboard poll known runs without scanning the experiment repository.** A notebook gets the latest measurements and exact per-metric counts locally or over HTTP. Switching between `plattli-serve` and `fbi-serve` requires changing only the API URL.
 
 Keep `Reader` for a single run. Build `Metrics` for one dataset, which can contain several filesystem roots. Both servers embed the same Plättli routes in process. FBI owns plotting, shares, preferences, browser transport and the UI.
 
-Start with two independent Reader fixes and the tail operation. They benefit existing callers before either server changes. Reuse the values endpoint for polling. Defer new storage formats, framework integrations and persistent result caches until measurements or a concrete consumer justify them.
+The two Reader fixes and two read optimizations have landed. Next, add and benchmark `Reader.tail()` independently of the server. Reuse the values endpoint for polling. Defer new storage formats, framework integrations and persistent result caches until measurements or a concrete consumer justify them.
 
 ## Delivery order
 
 | Step | Deliverable | Exit check |
 | --- | --- | --- |
-| 1 | Fix compacted reads and JSON columns in `Reader`, then add `Reader.tail()`. | Ship independently. Verify counts, exact values and numeric read sizes across compaction. |
+| 1 | Add `Reader.tail()` to the corrected single-run reader. | Ship independently. Verify counts, exact values and numeric read sizes across compaction. |
 | 2 | Build local `Metrics` with direct lookup, lazy listing and bounded workers. | A caller with known IDs performs no recursive scan. Compare with fresh readers. |
 | 3 | Build `plattli-serve` and the remote client together. | Run the local contract tests over HTTP, including freshness, errors and resource limits. Smoke-test an installed wheel without FBI. |
 | 4 | Switch FBI to delegation. | Run the same client suite against both servers in CI. Verify browser refresh and the plotting fast path. This completes v1. |
@@ -55,10 +55,11 @@ In `plattli/reader.py`, reuse the read and retry logic behind `rows` and `_metri
 
 Test overlap during log rotation, hot-only metrics, unequal cadences, partial trailing rows, raw and inline i128, step-based sequences, explicit indices, ranges and archives. Instrument a long fixed-width column to reject full reads and verify at most one stored value is fetched on a stable read. Range metadata, wide hot logs and JSONL can still require scanning. Existing long-lived reader rules apply. Refresh a live reader for new writes and reopen a replaced archive.
 
-### Two Reader fixes before extraction
+### Reader work completed before extraction
 
-1. **Missing files under `exclude_hot`.** Tighten `_missing_columnar_is_empty`. A live metric awaiting first compaction can legitimately have zero committed rows. A finalized directory missing a required file must fail in both modes. Delete a three-row raw value file and require `column_read_failed` for include, exclude and over-budget auto. Never return success with three steps and zero values. Preserve the existing test that excluded reads never open the hot logs.
-2. **JSON lists across compaction.** Build one-dimensional object arrays with one object per observation on every hot, compacted and sliced path. NumPy can turn equal-length lists into an extra dimension. Log `[0]`, `[1]`, then `[2, 3]` across a compaction boundary. Check shape `(3,)` for the full column and one object per selected row in slices, tables and bundles. The last sample must remain `[2, 3]` before and after finalization.
+- `3829dcc` makes missing required files fail for finalized directories even under `exclude_hot`. A live metric awaiting first compaction can still have zero committed rows. Verified FBI bundle errors under include, exclude and over-budget auto.
+- `d4a7633` preserves one object per JSON observation across compaction. Checked equal-length, ragged and empty lists in full columns, slices, tables and scalar reads, plus a decoded FBI bundle.
+- `2a0d228` validates a metric name on first appearance in each hot snapshot. `1c27631` reuses the captured value count and checks the reopened manifest's file identity and timestamps before reusing a parse for an open inline tail.
 
 ## Known IDs and discovery
 
@@ -137,16 +138,28 @@ Test with a blocked large download and a second queued bundle. A small tail quer
 
 ### Baseline and benchmarks
 
-Local synthetic baseline from 2026-12-16 on tmpfs, Python 3.14.10. Medians of seven sequential trials after warmup, opening a fresh reader per run. Each run had 25 dense hot rows and three compacted float32 values for the requested metric. Times cover all runs in the row.
+On 2026-12-16, the polling benchmark read identical synthetic runs on local tmpfs and three read-only mounts of one VPS directory. Each run had three compacted float32 observations for the requested metric and 25 dense hot rows. Every read opened a fresh `Reader` for a known path. The harness checks step 27, the exact value and, when requested, 28 observations. Excluding hot rows returns step 2.
 
-| Current Reader workload | Latest sample | Latest sample plus `rows` | Latest compacted sample only |
-| --- | ---: | ---: | ---: |
-| One of 12,000 metrics in one run | 845 ms | 873 ms | 33 ms |
-| One metric in each of 200 single-metric runs | 38 ms | 40 ms | 13 ms |
+| Latest sample, one of 12,000 metrics | Local tmpfs | SSHFS | WebDAV | NFSv4.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Original reader, `v0.23.0` | 877 ms | 1.61 s | 1.43 s | 851 ms |
+| After both fixes and optimizations, `1c27631` | 149 ms | 749 ms | 636 ms | 151 ms |
 
-Processing the hot log dominates the wide case. A temporary experiment validating each distinct metric name once per hot snapshot reduced the latest-sample median to 160 ms. Benchmark that small change in `_ensure_hot` first. The measurements exclude HTTP and network storage. The proposed `tail` has yet to be implemented.
+| Latest sample from each of 200 runs | Local tmpfs | SSHFS | WebDAV | NFSv4.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Original, sequential, first pass | 46 ms | 49.31 s | 19.43 s | 41.74 s |
+| Original, eight workers, first pass | 164 ms | 6.95 s | 10.55 s | 6.97 s |
+| Original, eight workers, reused mount | 150 ms | 5.04 s | 8.39 s | 778 ms |
+| Updated, eight workers, reused mount | 149 ms | 4.85 s | 6.26 s | 203 ms |
 
-Benchmark `tail` against `metric(idx=-1)` plus `rows` on the same reader. Repeat the wide case and a dashboard sweep of hundreds of runs locally and on a network filesystem when available. Record opens, stats, bytes read, latency, throughput and peak memory at fixed concurrency. Measure Python and HTTP separately. A consistent count is valuable even where parsing the shared hot log dominates.
+The sequential sweep is a single observation. Other cells are medians of three trials. First passes used fresh client mounts. The wide case had one warmup pass. No server caches were flushed. Timings exclude mounting and Python startup. These are separate runs. The individual commit messages report paired comparisons.
+
+**NFS cache state matters.** With a fresh NFS mount the updated eight-worker sweep still took 6.95 s. The three passes on a reused mount took 2.43 s, 203 ms and 183 ms. Report both conditions when testing dashboard polling. Static fixtures do not test freshness after a live write.
+
+- Python 3.14.10, NumPy 2.4.1. All mounts ran through SSH. SSHFS 3.7.7 used a 20-second directory cache. WebDAV used rclone 1.76.0 with a five-minute directory cache, polling disabled and VFS disk caching off. Both had one-second attribute timeouts. The server used rclone 1.60.1-DEV for SFTP and WebDAV and native Linux NFSv4.2 over TCP with normal client caching and 128 KiB reads.
+- On every filesystem the wide latest read now reads 1,009,826 manifest bytes instead of 1,514,739. It still processes a 4,546,140-byte hot log. Python bytes read include filesystem cache hits. A single batched request served near the data could avoid moving those bytes across the network.
+
+Next, compare `Reader.tail()` with `metric(idx=-1)` plus `rows` on the same reader. Record opens, stats, bytes read, latency, throughput and peak memory. Later compare an HTTP batch served beside the data with direct mounted reads. Vary the worker count for each environment.
 
 ## Existing FBI regression coverage to carry over
 
