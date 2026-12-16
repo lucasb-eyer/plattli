@@ -28,6 +28,13 @@ from .writer import (
 )
 
 
+def _values_array(values, dtype):
+    if dtype is object:
+        # np.asarray expands equal-length JSON lists into extra dimensions.
+        return np.fromiter(values, dtype=object, count=len(values))
+    return np.asarray(values, dtype=dtype)
+
+
 class _ManifestStale(Exception):
     pass
 
@@ -474,7 +481,7 @@ class Reader:
             return np.asarray([], dtype=_value_dtype(dtype))
         if dtype == JSONL_DTYPE:
             # offset+count never exceeds the metric count, so slice the cached list directly.
-            return np.asarray(self._read_jsonl_values(name)[offset:offset + count], dtype=object)
+            return _values_array(self._read_jsonl_values(name)[offset:offset + count], object)
         if dtype not in DTYPE_TO_NUMPY:
             raise ValueError(f"unsupported dtype for {name} in run {self._run_name}: {dtype}")
         return _decode_numeric(self._read_numeric_bytes(name, dtype, offset, count), dtype)
@@ -662,7 +669,7 @@ class Reader:
                 hot_sel = hot_values[hot_keep]
             else:
                 hot_sel = [value for value, keep in zip(hot_values, hot_keep) if keep]
-            values = self._concat([col, np.asarray(hot_sel, dtype=np_dtype)], np_dtype)
+            values = self._concat([col, _values_array(hot_sel, np_dtype)], np_dtype)
         if indices is not None and values is not None:
             count = min(len(indices), len(values))
             indices = indices[:count]
@@ -1152,7 +1159,7 @@ class Reader:
                 return np.asarray([], dtype=object)
             if len(values) > count:
                 values = values[:count]
-            return np.asarray(values, dtype=object)
+            return _values_array(values, object)
         if dtype not in DTYPE_TO_NUMPY:
             raise ValueError(f"unsupported dtype for {name} in run {self._run_name}: {dtype}")
         indices_count, _ = self._indices_count_and_last(name, spec.get("indices"))
@@ -1205,13 +1212,8 @@ class Reader:
         _, hot_values = self._hot_tail(name, spec, len(columnar))
         if not hot_values:
             return columnar
-        if spec is None or spec.get("dtype") == JSONL_DTYPE:
-            hot_arr = np.asarray(hot_values, dtype=object)
-            if columnar.size == 0:
-                return hot_arr
-            return np.concatenate([columnar, hot_arr])
-        dtype = spec.get("dtype")
-        hot_arr = np.asarray(hot_values, dtype=_value_dtype(dtype))
+        dtype = object if spec is None or spec.get("dtype") == JSONL_DTYPE else _value_dtype(spec["dtype"])
+        hot_arr = _values_array(hot_values, dtype)
         if columnar.size == 0:
             return hot_arr
         return np.concatenate([columnar, hot_arr])
@@ -1235,7 +1237,7 @@ class Reader:
         )
         return (
             self._concat([indices, hot_indices], np.uint32),
-            self._concat([values, np.asarray(hot_values, dtype=dtype)], dtype),
+            self._concat([values, _values_array(hot_values, dtype)], dtype),
         )
 
     @_retry_stale_manifest

@@ -291,6 +291,33 @@ class TestReaderDtypes(unittest.TestCase):
             self.assertEqual(r.metric_values("hot_only").dtype, np.int64)
             self.assertEqual(r.metric_values("hot_only", dtype="storage").dtype, np.uint8)
 
+    def test_json_lists_remain_single_observations_across_compaction(self):
+        path = Path(self.tmp.name) / "lists"
+        writer = plattli.CompactingWriter(path, hotsize=2)
+        samples = [[0], [1], [2, 3]]
+        for sample in samples:
+            writer.write(tags=sample, empty=[])
+            writer.end_step()
+        writer._wait_for_compaction()  # Two equal-width lists committed, one longer list hot.
+
+        for finalized in (False, True):
+            if finalized:
+                writer.finish()
+            with self.subTest(finalized=finalized), plattli.Reader(path) as reader:
+                steps, values = reader.metric("tags")
+                self.assertEqual(steps.tolist(), [0, 1, 2])
+                for column in (values, reader.metric_values("tags")):
+                    self.assertEqual(column.dtype, object)
+                    self.assertEqual(column.shape, (3,))
+                    self.assertEqual(column.tolist(), samples)
+                self.assertEqual(reader.metric_values("tags", istop=2).shape, (2,))
+                self.assertEqual(reader.metric("tags", idx=-1), (2, [2, 3]))
+                steps, cols = reader.table(["tags", "empty"], start=1)
+                self.assertEqual(steps.tolist(), [1, 2])
+                self.assertEqual(cols["tags"].tolist(), samples[1:])
+                self.assertEqual(cols["empty"].shape, (2,))
+                self.assertEqual(cols["empty"].tolist(), [[], []])
+
     def test_json_and_steps_are_unchanged(self):
         path = self.make_run({"value": ("jsonl", [2**32 - 2, 2**32 - 1], ["a", {"b": 2}])})
         with plattli.Reader(path) as r:
