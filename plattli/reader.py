@@ -864,9 +864,9 @@ class Reader:
             for name, value in row.items():
                 if name == "step":
                     continue
-                _validate_metric_name(name, self._run_name)
                 col = self._hot_columns.get(name)
                 if col is None:
+                    _validate_metric_name(name, self._run_name)
                     col = {"indices": [], "values": []}
                     self._hot_columns[name] = col
                 col["indices"].append(step)

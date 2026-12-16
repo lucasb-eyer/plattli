@@ -61,6 +61,21 @@ class TestReader(unittest.TestCase):
                 self.assertEqual(steps.tolist(), [0, 1, 2])
                 self.assertEqual(values.tolist(), [0, 100, 200])
 
+    def test_hot_names_validated_once_per_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "plattli.json").write_text("{}")
+            hot = root / "hot.jsonl"
+            hot.write_text('{"step":0,"loss":1}\n{"step":1,"loss":2,"new":3}\n')
+            with plattli.Reader(root) as r:
+                with mock.patch("plattli.reader._validate_metric_name", wraps=plattli.reader._validate_metric_name) as validate:
+                    self.assertEqual(r.metrics(), ["loss", "new"])
+                    self.assertEqual([call.args[0] for call in validate.call_args_list], ["loss", "new"])
+                hot.write_text('{"step":0,"loss":1}\n{"step":1,"../invalid":2}\n')
+                r.refresh()
+                with self.assertRaisesRegex(ValueError, "invalid metric path"):
+                    r.metrics()
+
     def test_reader_accepts_trusted_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             run_root = Path(tmp) / "run"
