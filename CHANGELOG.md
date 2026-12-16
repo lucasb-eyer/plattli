@@ -2,6 +2,29 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.23.1
+
+- Fixed `Reader(exclude_hot=True)` silently returning empty data when a required
+  value or index file was missing from a finalized run. A live metric awaiting
+  its first compaction can still have zero compacted observations.
+- JSON list measurements now occupy one element each in a one-dimensional
+  object array. Equal-length lists no longer add an extra dimension, and
+  lists of different lengths work across compaction, slices and tables.
+- Fixed value range queries on monotonic `u64` columns with NumPy 1.x.
+  For example, `vstop=2**63 - 1` could include `2**63`.
+- Sped up reads of wide live runs by validating each distinct metric name
+  once per hot snapshot.
+- Reduced file checks and manifest reads for metrics with open-ended inline
+  indices, especially on network filesystems.
+- Raised the declared NumPy minimum to 1.23 for object arrays created with
+  `np.fromiter`.
+
+## 0.23.0
+
+- Config links within a run now use relative paths so they survive moves.
+  If an older `plattli/config.json` link breaks, `Reader.config()` falls back
+  to the run's top-level `config.json`.
+
 ## 0.22.0
 
 - Added signed `i128` for Python integers beyond 64 bits, returned as object arrays
