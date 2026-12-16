@@ -27,12 +27,17 @@ def test_tail_matches_last_scalar_and_per_metric_count(tmp_path, zipped, optimiz
 
     with Reader(tmp_path) as reader:
         for name in reader.metrics():
-            step, value, count = reader.tail(name)
-            sample = reader.metric(name, idx=-1)
-            assert (step, value, count) == (*sample, reader.rows(name)), name
-            assert type(step) is np.uint32
-            assert type(value) is type(sample[1]), name
-            assert type(count) is int
+            for dtype in ("standard", "storage"):
+                # Use the range reader as an independent reference for both APIs.
+                steps, values = reader.metric(name, istart=-1, dtype=dtype)
+                step, value, count = reader.tail(name, dtype=dtype)
+                assert (step, value, count) == (steps[0], values[0], reader.rows(name)), name
+                assert type(step) is np.uint32
+                assert type(value) is type(values[0]), name
+                assert type(count) is int
+                sample = reader.metric(name, idx=-1, dtype=dtype)
+                assert sample == (step, value)
+                assert type(sample[1]) is type(value)
         assert reader.tail("raw") == (44, 10**30 + 24**2, 25)
         assert reader.tail("by_row") == (44, 10**30 + 3 * 24, 25)
         assert reader.tail("by_step") == (44, 10**30 + 7 * 44, 25)
@@ -59,9 +64,17 @@ def test_tail_merges_only_newer_hot_samples_and_respects_exclusion(tmp_path):
     with Reader(tmp_path) as reader:
         assert reader.tail("loss") == (9, 0.25, 3)
         assert type(reader.tail("loss")[1]) is np.float32
+        assert type(reader.tail("loss", dtype=np.float64)[1]) is np.float64
+        assert type(reader.metric("loss", idx=-1, dtype=np.float64)[1]) is np.float64
+        for bounds in ({"stop": 4}, {"istop": 2}, {"vstart": 0.5}):
+            assert reader.metric("loss", idx=-1, **bounds) == (4, 0.5)
         assert reader.tail("committed") == (4, 7, 1)
         assert reader.tail("new") == (9, 10**20 + 1, 2)
+        with pytest.raises(OverflowError):
+            reader.tail("new", dtype=np.int64)
         assert reader.tail("other") == (10, [1, 2], 1)
+        with pytest.raises(TypeError):
+            reader.tail("other", dtype=np.int64)
         with pytest.raises(IndexError):
             reader.tail("empty")
         with pytest.raises(KeyError):
@@ -70,6 +83,8 @@ def test_tail_merges_only_newer_hot_samples_and_respects_exclusion(tmp_path):
         assert reader.tail("loss") == (4, 0.5, 2)
         with pytest.raises(IndexError):
             reader.tail("new")
+        with pytest.raises(KeyError):
+            reader.tail("other")
 
 
 def test_tail_uses_last_complete_index_value_pair(tmp_path):
@@ -102,7 +117,7 @@ def test_tail_follows_live_step_sequence_growth(tmp_path):
 
 
 @pytest.mark.parametrize("source", ["cold", "hot", "sequence"])
-def test_tail_reads_only_the_last_index_and_at_most_one_value(tmp_path, source, monkeypatch):
+def test_latest_sample_reads_only_the_last_index_and_at_most_one_value(tmp_path, source, monkeypatch):
     count = 100_000
     spec = {"dtype": "f32", "indices": "indices"}
     np.arange(count, dtype=np.uint32).tofile(tmp_path / "loss.indices")
@@ -131,29 +146,53 @@ def test_tail_reads_only_the_last_index_and_at_most_one_value(tmp_path, source, 
             fh.read = track_read
         return fh
 
+    expected = [("loss.indices", (count - 1) * 4, 4)]
+    if source == "cold":
+        expected.append(("loss.f32", (count - 1) * 4, 4))
     monkeypatch.setattr(Path, "open", track_open)
     with Reader(tmp_path) as reader:
         last = count if source == "hot" else count - 1
         assert reader.tail("loss") == (last, last, last + 1)
-    expected = [("loss.indices", (count - 1) * 4, 4)]
-    if source == "cold":
-        expected.append(("loss.f32", (count - 1) * 4, 4))
-    assert reads == expected
+        assert reads == expected
+        reads.clear()
+        assert reader.metric("loss", idx=np.int64(-1)) == (last, last)
+        assert reads == expected
 
 
-def test_tail_seeks_in_stored_zip_members(tmp_path):
+@pytest.mark.parametrize("compression", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
+def test_latest_sample_seeks_in_zip_members(tmp_path, compression):
     count = 100_000
-    with zipfile.ZipFile(tmp_path / "metrics.plattli", "w") as archive:
+    with zipfile.ZipFile(tmp_path / "metrics.plattli", "w", compression=compression) as archive:
         archive.writestr("plattli.json", '{"loss":{"indices":"indices","dtype":"f32"}}')
         archive.writestr("loss.indices", np.arange(count, dtype=np.uint32).tobytes())
-        archive.writestr("loss.f32", np.arange(count, dtype=np.float32).tobytes())
+        # Force a ZIP64 extra field in the local header only.
+        with archive.open("loss.f32", "w", force_zip64=True) as member:
+            member.write(np.arange(count, dtype=np.float32).tobytes())
     with Reader(tmp_path) as reader:
         reader.manifest()
         # Include the work zipfile does to seek, not just the requested slice.
         with mock.patch.object(reader._zip_fh, "read", wraps=reader._zip_fh.read) as read:
             assert reader.tail("loss") == (count - 1, count - 1, count)
-        sizes = [call.args[0] for call in read.call_args_list]
-        assert min(sizes) >= 0 and sum(sizes) < 256  # Two local headers and two scalars.
+            assert reader.metric("loss", idx=-1) == (count - 1, count - 1)
+        if compression == zipfile.ZIP_STORED:
+            sizes = [call.args[0] for call in read.call_args_list]
+            assert min(sizes) >= 0 and sum(sizes) < 512  # Two headers and two scalars per call.
+
+
+@pytest.mark.parametrize("short_member", ["loss.indices", "loss.f32"])
+def test_short_zip_members_fail_without_retry(tmp_path, short_member):
+    with zipfile.ZipFile(tmp_path / "metrics.plattli", "w") as archive:
+        archive.writestr("plattli.json", '{"loss":{"indices":"indices","dtype":"f32"}}')
+        for name, dtype in (("loss.indices", np.uint32), ("loss.f32", np.float32)):
+            archive.writestr(name, np.arange(2 if name == short_member else 3, dtype=dtype).tobytes())
+        # The central directory advertises a third row that was never stored.
+        archive.getinfo(short_member).file_size += 4
+    with Reader(tmp_path) as reader, mock.patch.object(reader, "refresh") as refresh:
+        with pytest.raises(zipfile.BadZipFile):
+            reader.tail("loss")
+        with pytest.raises(zipfile.BadZipFile):
+            reader.metric("loss", idx=-1)
+        refresh.assert_not_called()
 
 
 def test_tail_keeps_the_captured_count_when_a_new_row_lands(tmp_path, monkeypatch):

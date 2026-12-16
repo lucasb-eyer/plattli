@@ -49,7 +49,7 @@ steps, loss = curves["sweep/42"]["train/loss"]
 
 ### Latest step, value and count from one read
 
-For logging steps `[2, 4, 9]` and values `[1.0, 0.5, 0.25]`, `tail` returns `(9, 0.25, 3)` regardless of the lengths of other columns. Return the same exact scalar as `metric(name, idx=-1)`, including large integers and JSON. Match its `KeyError` for unknown names and `IndexError` for empty metrics. Map these to `column_not_found` and `index_out_of_range` in batches.
+For logging steps `[2, 4, 9]` and values `[1.0, 0.5, 0.25]`, `tail` returns `(9, 0.25, 3)` regardless of the lengths of other columns. Unfiltered `metric(name, idx=-1)` uses the same read and returns just the sample. Both accept keyword-only `dtype` and preserve large integers and JSON by default. Both raise `KeyError` for unknown names and `IndexError` for empty metrics. Map these to `column_not_found` and `index_out_of_range` in batches.
 
 In `plattli/reader.py`, `tail` and `rows` share the calculation of the last step and count. After capturing the hot logs, they find the committed prefix once, then count only newer hot samples. `tail` uses the last such sample, evaluates an inline sequence at the captured position or reads one stored value. A storage transition restarts the whole operation. Calling `rows()` and `metric()` separately can combine different observations.
 

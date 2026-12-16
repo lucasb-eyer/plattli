@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.24.0
+
+- Added `Reader.tail(name, *, dtype="standard")` for monitoring training
+  progress. It returns `(step, value, count)` with the latest sample and
+  the metric's exact observation count from the same read. With
+  `exclude_hot=True`, both cover only compacted rows.
+- Unfiltered `Reader.metric(name, idx=-1)` now uses the same fast path as
+  `tail()`, avoiding a second read of the last explicit index. It still
+  returns `(step, value)`.
+- On Python 3.11, reading a slice of an uncompressed ZIP member now skips
+  directly to the requested bytes. Short reads of archived values or indices
+  raise `zipfile.BadZipFile` without retrying.
+
 ## 0.23.1
 
 - Fixed `Reader(exclude_hot=True)` silently returning empty data when a required

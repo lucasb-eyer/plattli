@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import zipfile
 from bisect import bisect_right
 from collections.abc import Mapping
@@ -263,14 +264,19 @@ class Reader:
     def _read_zip_slice(self, name, offset, size):
         info = self._zip.getinfo(name)
         with self._zip.open(info) as fh:
-            if offset:
-                # ZipExtFile.seek reads the entire prefix on Python 3.11. For a
-                # stored member, open() has positioned our handle at the payload.
-                if info.compress_type == zipfile.ZIP_STORED and offset + size <= info.compress_size == info.file_size:
-                    self._zip_fh.seek(offset, os.SEEK_CUR)
-                    return self._zip_fh.read(size)
-                fh.seek(offset)
-            return fh.read(size)
+            if (sys.version_info < (3, 12) and offset and info.compress_type == zipfile.ZIP_STORED
+                    and offset + size <= info.compress_size == info.file_size):
+                # On 3.11 open() leaves our handle at the payload and
+                # ZipExtFile.seek() would read the entire prefix.
+                self._zip_fh.seek(offset, os.SEEK_CUR)
+                data = self._zip_fh.read(size)
+            else:
+                if offset:
+                    fh.seek(offset)
+                data = fh.read(size)
+        if len(data) != size:
+            raise zipfile.BadZipFile(f"short read of {name} in run {self._run_name}")
+        return data
 
     def _zip_member_size(self, name):
         return self._zip.getinfo(name).file_size
@@ -959,27 +965,27 @@ class Reader:
         return self._rows_cache[name]
 
     @_retry_stale_manifest
-    def tail(self, name):
+    def tail(self, name, *, dtype="standard"):
         """Read (last step, last value, observation count) for one metric.
 
         The sample and count share one read, including hot rows unless excluded.
-        As with metric(name, idx=-1), unknown names raise KeyError and empty
-        metrics raise IndexError.
+        The value follows metric(name, idx=-1, dtype=dtype). Unknown names
+        raise KeyError and empty metrics raise IndexError.
         """
         spec = self._metric_spec(name, allow_hot=True)
         count, step, hot = self._tail_position(name, spec)
         if not count:
             raise IndexError(f"index -1 out of range for metric {name} in run {self._run_name}")
         if hot is not None:
-            dtype = object if spec is None or spec["dtype"] == JSONL_DTYPE else _value_dtype(spec["dtype"])
-            values = _values_array(hot["values"][-1:], dtype)
-        elif "values" in spec:
+            storage = object if spec is None or spec["dtype"] == JSONL_DTYPE else _value_dtype(spec["dtype"])
+            values = _values_array(hot["values"][-1:], storage)
+        elif spec.get("values", {}).get("on") == "step":
             values = _sequence_array(spec, count - 1, 1, indices=[step])
         else:
             values = self._read_value_slice(name, spec, count - 1, 1)
-            if not len(values):
+            if self.kind == "dir" and not len(values):
                 raise _ManifestStale(name)
-        return np.uint32(step), self._convert_values(name, values, "standard")[0], count
+        return np.uint32(step), self._convert_values(name, values, dtype)[0], count
 
     def _probe_metric_count(self, name, spec):
         if spec.get("indices") != "indices":
@@ -1320,8 +1326,8 @@ class Reader:
         if source == target:
             return values
         if target.kind in "iu" and not np.can_cast(source, target, casting="safe"):
-            if source.kind == "O" and (self._manifest[name].get("dtype") == "i128"
-                                        or self._manifest[name].get("values") == "sequence"):
+            if (source.kind == "O" and name in self._manifest
+                    and (self._manifest[name].get("dtype") == "i128" or self._manifest[name].get("values") == "sequence")):
                 values = np.asarray(values, dtype=object)
             elif source.kind not in "biuf":
                 raise TypeError(f"cannot convert {source} values to {target} for metric {name}")
@@ -1472,8 +1478,10 @@ class Reader:
         """
         if self._selector_kind(start, stop, istart, istop, vstart, vstop) is None:
             if isinstance(idx, (int, np.integer)) and not isinstance(idx, bool):
+                if idx == -1:
+                    return self.tail(name, dtype=dtype)[:2]
                 # Fast path: seek-read just the one requested row instead of the whole column.
-                indices, values = self._metric_select(name, None, None, int(idx), None if idx == -1 else int(idx) + 1, None, None)
+                indices, values = self._metric_select(name, None, None, int(idx), int(idx) + 1, None, None)
                 if len(indices) != 1:
                     raise IndexError(f"index {idx} out of range for metric {name} in run {self._run_name}")
                 return indices[0], self._convert_values(name, values, dtype)[0]
