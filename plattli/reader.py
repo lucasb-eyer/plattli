@@ -605,7 +605,7 @@ class Reader:
             def value_at(pos):
                 fh.seek(pos * itemsize)
                 value = _decode_numeric(fh.read(itemsize), dtype)[0]
-                # NumPy 1.x can round uint64 comparisons with Python ints through float64.
+                # NumPy 1.23 and 1.24 can lose precision comparing uint64 scalars to Python ints.
                 return int(value) if dtype == "u64" else value
             return self._monotonic_chunks(value_at, direction, vstart, vstop, count)
 
