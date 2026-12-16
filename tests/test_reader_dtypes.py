@@ -431,6 +431,7 @@ class TestReaderDtypes(unittest.TestCase):
 
     def test_retired_hot_rows_restart_empty_index_reads(self):
         reads = {
+            "tail": lambda r: r.tail("value"),
             "values": lambda r: r.metric_values("value").tolist(),
             "metric": lambda r: r.metric("value")[1].tolist(),
             "scalar": lambda r: int(r.metric("value", idx=-1)[1]),
@@ -473,7 +474,7 @@ class TestReaderDtypes(unittest.TestCase):
                                 self.assertEqual(reader.manifest()["value"]["indices"], [])
                                 finalize()
                                 result = read(reader)
-                            expected = {"scalar": last, "range": [last], "value_range": [last],
+                            expected = {"tail": (1, last, 2), "scalar": last, "range": [last], "value_range": [last],
                                         "indices": [0, 1], "rows": 2}.get(name, [100, last])
                             self.assertEqual(result, expected)
 
@@ -508,6 +509,7 @@ class TestReaderDtypes(unittest.TestCase):
 
     def test_compaction_landing_after_columnar_snapshot_keeps_every_row(self):
         reads = {
+            "tail": ("_columnar_count_and_last_step", lambda r: r.tail("value")),
             "values": ("_columnar_values", lambda r: r.metric_values("value").tolist()),
             "metric": ("_columnar_values", lambda r: r.metric("value")[1].tolist()),
             "indices": ("_columnar_indices", lambda r: r.metric_indices("value").tolist()),
@@ -542,7 +544,8 @@ class TestReaderDtypes(unittest.TestCase):
                     with mock.patch.object(reader, method, side_effect=land_compaction):
                         result = read(reader)
                     self.assertTrue(landed)
-                    self.assertEqual(result, [0, 1, 2] if name == "indices" else 3 if name == "rows" else [100, 200, 300])
+                    expected = {"indices": [0, 1, 2], "rows": 3, "tail": (2, 300, 3)}
+                    self.assertEqual(result, expected.get(name, [100, 200, 300]))
 
     def test_empty_index_recovery_preserves_explicit_refresh_and_exclude_hot(self):
         path = Path(self.tmp.name) / "refresh-contract"
@@ -574,6 +577,7 @@ class TestReaderDtypes(unittest.TestCase):
 
     def test_cold_file_promotion_races_restart_original_selection(self):
         reads = {
+            "tail": lambda r: r.tail("value"),
             "values": lambda r: r.metric_values("value"),
             "metric": lambda r: r.metric("value")[1],
             "scalar": lambda r: r.metric("value", idx=1)[1],
@@ -615,9 +619,13 @@ class TestReaderDtypes(unittest.TestCase):
                             else:
                                 values = read(reader)
                         self.assertTrue(promoted)
-                        self.assertEqual(values.dtype, np.int64)
-                        self.assertEqual(np.asarray(values).tolist(), 200 if name == "scalar" else
-                                         [100, 200, 300] if name in ("values", "metric") else [200])
+                        if name == "tail":
+                            self.assertEqual(values, (2, 300, 3))
+                            self.assertIsInstance(values[1], np.int64)
+                        else:
+                            self.assertEqual(values.dtype, np.int64)
+                            self.assertEqual(np.asarray(values).tolist(), 200 if name == "scalar" else
+                                             [100, 200, 300] if name in ("values", "metric") else [200])
                     writer.finish(optimize=False, zip=False)
 
     def test_unchanged_hot_snapshot_checks_manifest_once_and_cold_reads_do_not(self):

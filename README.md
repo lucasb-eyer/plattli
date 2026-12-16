@@ -163,6 +163,7 @@ with Reader("/experiments/123456") as r:
     print(r.rows("loss"), r.approx_max_rows(), r.when_exported())
     steps, values = r.metric("loss")
     step, value = r.metric("loss", idx=-1)
+    step, value, count = r.tail("loss")
 ```
 
 - Prefers `metrics.plattli` if present, otherwise reads the `plattli/` directory.
@@ -178,6 +179,13 @@ with Reader("/experiments/123456") as r:
 - List all available metric names with `metrics()`.
 - Read a metric with one of `metric(name, idx=None) -> (indices, values)`, `metric_indices(name)`, `metric_values(name)`, which return numpy arrays.
 - An integer `idx` (like `idx=-1` for the latest value) reads just that one row, without loading the whole column.
+- Use `tail(name)` to poll a metric. It returns the same step and value as
+  `metric(name, idx=-1)` plus the exact observation count from the same read.
+  For steps `[2, 4, 9]` and values `[1.0, 0.5, 0.25]` it returns `(9, 0.25, 3)`.
+  With `exclude_hot=True`, both the sample and count cover only compacted rows.
+  Unknown metrics raise `KeyError` and metrics with no visible samples raise `IndexError`.
+  At most one stored numeric value is needed. Reading hot logs, range metadata
+  or JSONL values can still require scanning those files.
 - Values default to `dtype="standard"`: integers that fit are returned as `int64`, wider `u64` and `i128` as Python
   integers in object arrays, floats keep
   their width, JSON values are object arrays. Steps are always `uint32`.

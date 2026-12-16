@@ -1,18 +1,18 @@
 # Plättli metrics server and Python client
 
-Revised 2026-12-16 against Plättli `1c27631` and Flättlibrettli `d2d8e1b`. The APIs below are proposals. The regression table records the six existing FBI fixes.
+Revised 2026-12-16 after Plättli `v0.23.1` and the addition of `Reader.tail()`. The multi-run and server APIs below are proposals. The regression table records the six existing FBI fixes through Flättlibrettli `d2d8e1b`.
 
 **The first release should let a dashboard poll known runs without scanning the experiment repository.** A notebook gets the latest measurements and exact per-metric counts locally or over HTTP. Switching between `plattli-serve` and `fbi-serve` requires changing only the API URL.
 
 Keep `Reader` for a single run. Build `Metrics` for one dataset, which can contain several filesystem roots. Both servers embed the same Plättli routes in process. FBI owns plotting, shares, preferences, browser transport and the UI.
 
-The two Reader fixes and two read optimizations have landed. Next, add and benchmark `Reader.tail()` independently of the server. Reuse the values endpoint for polling. Defer new storage formats, framework integrations and persistent result caches until measurements or a concrete consumer justify them.
+The single-run Reader work is complete. Next, build local `Metrics` around direct reads of known IDs. Reuse the values endpoint for polling when adding HTTP. Defer new storage formats, framework integrations and persistent result caches until measurements or a concrete consumer justify them.
 
 ## Delivery order
 
 | Step | Deliverable | Exit check |
 | --- | --- | --- |
-| 1 | Add `Reader.tail()` to the corrected single-run reader. | Ship independently. Verify counts, exact values and numeric read sizes across compaction. |
+| 1 | Done. Added `Reader.tail()` independently of the server. | Verified counts, exact values and bounded numeric reads across compaction and archives. |
 | 2 | Build local `Metrics` with direct lookup, lazy listing and bounded workers. | A caller with known IDs performs no recursive scan. Compare with fresh readers. |
 | 3 | Build `plattli-serve` and the remote client together. | Run the local contract tests over HTTP, including freshness, errors and resource limits. Smoke-test an installed wheel without FBI. |
 | 4 | Switch FBI to delegation. | Run the same client suite against both servers in CI. Verify browser refresh and the plotting fast path. This completes v1. |
@@ -51,9 +51,9 @@ steps, loss = curves["sweep/42"]["train/loss"]
 
 For logging steps `[2, 4, 9]` and values `[1.0, 0.5, 0.25]`, `tail` returns `(9, 0.25, 3)` regardless of the lengths of other columns. Return the same exact scalar as `metric(name, idx=-1)`, including large integers and JSON. Match its `KeyError` for unknown names and `IndexError` for empty metrics. Map these to `column_not_found` and `index_out_of_range` in batches.
 
-In `plattli/reader.py`, reuse the read and retry logic behind `rows` and `_metric_select`. Capture hot rows first. Use `_columnar_count_and_last_step` once for the committed prefix, then count only hot samples newer than that boundary. Take the last such sample or read the final committed value with `_read_value_slice`. Retry the whole operation on a storage transition. Calling `rows()` and `metric()` separately can combine different observations.
+In `plattli/reader.py`, `tail` and `rows` share the calculation of the last step and count. After capturing the hot logs, they find the committed prefix once, then count only newer hot samples. `tail` uses the last such sample, evaluates an inline sequence at the captured position or reads one stored value. A storage transition restarts the whole operation. Calling `rows()` and `metric()` separately can combine different observations.
 
-Test overlap during log rotation, hot-only metrics, unequal cadences, partial trailing rows, raw and inline i128, step-based sequences, explicit indices, ranges and archives. Instrument a long fixed-width column to reject full reads and verify at most one stored value is fetched on a stable read. Range metadata, wide hot logs and JSONL can still require scanning. Existing long-lived reader rules apply. Refresh a live reader for new writes and reopen a replaced archive.
+Regression tests cover overlap, hot-only metrics, unequal cadences, partial trailing rows, raw and inline i128, step-based sequences, explicit indices, ranges and archives. A 100,000-row fixture checks actual read sizes, including seeks inside stored ZIP members. Range metadata, wide hot logs and JSONL can still require scanning. Refresh a live reader for new writes and reopen a replaced archive.
 
 ### Reader work completed before extraction
 
@@ -159,7 +159,22 @@ The sequential sweep is a single observation. Other cells are medians of three t
 - Python 3.14.10, NumPy 2.4.1. All mounts ran through SSH. SSHFS 3.7.7 used a 20-second directory cache. WebDAV used rclone 1.76.0 with a five-minute directory cache, polling disabled and VFS disk caching off. Both had one-second attribute timeouts. The server used rclone 1.60.1-DEV for SFTP and WebDAV and native Linux NFSv4.2 over TCP with normal client caching and 128 KiB reads.
 - On every filesystem the wide latest read now reads 1,009,826 manifest bytes instead of 1,514,739. It still processes a 4,546,140-byte hot log. Python bytes read include filesystem cache hits. A single batched request served near the data could avoid moving those bytes across the network.
 
-Next, compare `Reader.tail()` with `metric(idx=-1)` plus `rows` on the same reader. Record opens, stats, bytes read, latency, throughput and peak memory. Later compare an HTTP batch served beside the data with direct mounted reads. Vary the worker count for each environment.
+### Latest sample and exact count
+
+The following medians compare `v0.23.1` calling `metric(idx=-1)` then `rows` on the same fresh reader with one `tail()` call. Each run was checked for the expected step, value and count. Same fixtures and mount settings as above, with alternating trial order and one warmup per method on reused mounts.
+
+| Workload, before → after | Local tmpfs | SSHFS | WebDAV | NFSv4.2 |
+| --- | ---: | ---: | ---: | ---: |
+| One metric of 12,000, 25 hot rows | 163 → 163 ms | 794 → 776 ms | 872 → 888 ms | 162 → 163 ms |
+| 200 live runs, eight workers | 139 → 111 ms | 5.15 → 4.50 s | 6.28 → 6.31 s | 162 → 129 ms |
+| One finalized float32 metric, 20,000 explicit steps | 92 → 65 µs | 193 → 130 ms | 172 → 100 ms | 121 → 90 µs |
+
+Four pairs for wide reads, six for the finalized column, four for the sweep on SSHFS and WebDAV and eight on tmpfs and NFS. With **fresh NFS mounts** for every sweep, four pairs gave 6.31 → 6.25 s (32 runs/s). Reusing the mount gave 1,234 → 1,552 runs/s. On the small finalized column, each local and warm NFS trial averaged 50 opens.
+
+- Per live run, successful opens fell from five to four, explicit stats from four to three and descriptor stats from four to three. Wide reads still processed 5,555,966 bytes and peaked around 91 MiB of Python process RSS with either method. The hot log dominates this case.
+- On the finalized column, successful opens fell from five to three. One four-byte index and one four-byte value suffice. On Python 3.11, seeking inside stored ZIP members used to read the entire prefix. For the archived version of the same run, bytes read by Python including archive metadata fell from 320,485 to 409. Python 3.14 already had efficient seeks (501 → 409 bytes).
+
+Next, compare a batch served beside the data with direct mounted reads. Vary the worker count for each environment and distinguish fresh mounts from repeated polling.
 
 ## Existing FBI regression coverage to carry over
 

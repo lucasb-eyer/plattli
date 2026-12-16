@@ -1,6 +1,7 @@
 import json
 import os
 import zipfile
+from bisect import bisect_right
 from collections.abc import Mapping
 from functools import wraps
 from pathlib import Path
@@ -260,9 +261,14 @@ class Reader:
                     raise
 
     def _read_zip_slice(self, name, offset, size):
-        # Members are ZIP_STORED, so seeking is O(1); never read more than asked for.
-        with self._zip.open(name) as fh:
+        info = self._zip.getinfo(name)
+        with self._zip.open(info) as fh:
             if offset:
+                # ZipExtFile.seek reads the entire prefix on Python 3.11. For a
+                # stored member, open() has positioned our handle at the payload.
+                if info.compress_type == zipfile.ZIP_STORED and offset + size <= info.compress_size == info.file_size:
+                    self._zip_fh.seek(offset, os.SEEK_CUR)
+                    return self._zip_fh.read(size)
                 fh.seek(offset)
             return fh.read(size)
 
@@ -727,6 +733,9 @@ class Reader:
                 raise FileNotFoundError(f"missing values file for {name} in run {self._run_name}")
 
     def _indices_count_and_last(self, name, indices_spec):
+        if name in self._value_snapshots:
+            # A live sequence captured its explicit index tail before reading the head.
+            return self._value_snapshots[name][1]
         if indices_spec == "ranges":
             count, records = self._range_snapshot(name, self._manifest[name])
             return count, self._range_step(records, count - 1) if count else None
@@ -807,7 +816,7 @@ class Reader:
         if name not in self._value_snapshots:
             if spec.get("indices") != "indices":
                 raise ValueError(f"live value sequences require explicit indices for {name}")
-            count, _ = self._indices_count_and_last(name, "indices")
+            count, last_step = self._indices_count_and_last(name, "indices")
             try:
                 payload = json.loads(self._read_text(f"{name}.values"))
             except (FileNotFoundError, KeyError):
@@ -818,8 +827,8 @@ class Reader:
             sequence = payload["values"]
             resolved = {**spec, **payload, "values": {**sequence, "count": min(count, sequence.get("count", count))}}
             _value_sequence(resolved)
-            self._value_snapshots[name] = resolved
-        return self._value_snapshots[name]
+            self._value_snapshots[name] = resolved, (count, last_step)
+        return self._value_snapshots[name][0]
 
     def _check_storage_metadata(self, names):
         """Only probe after missing numeric storage or loading a fresh hot snapshot.
@@ -929,22 +938,48 @@ class Reader:
         self._ensure_manifest()
         return self._manifest
 
+    def _tail_position(self, name, spec):
+        """Return the count, last step and hot column if it supplies the last row."""
+        count, step = self._columnar_count_and_last_step(name, spec)
+        hot = self._hot_columns.get(name)
+        if hot is None:
+            return count, step, None
+        # Compaction may have committed a prefix of the sorted hot snapshot.
+        steps = hot["indices"]
+        if step is not None and steps[-1] <= step:
+            return count, step, None
+        overlap = bisect_right(steps, step) if step is not None else 0
+        return count + len(steps) - overlap, steps[-1], hot
+
     @_retry_stale_manifest
     def rows(self, name):
-        if name in self._rows_cache:
-            return self._rows_cache[name]
-        self._ensure_hot()
+        if name not in self._rows_cache:
+            spec = self._metric_spec(name, allow_hot=True)
+            self._rows_cache[name] = self._tail_position(name, spec)[0]
+        return self._rows_cache[name]
+
+    @_retry_stale_manifest
+    def tail(self, name):
+        """Read (last step, last value, observation count) for one metric.
+
+        The sample and count share one read, including hot rows unless excluded.
+        As with metric(name, idx=-1), unknown names raise KeyError and empty
+        metrics raise IndexError.
+        """
         spec = self._metric_spec(name, allow_hot=True)
-        columnar_count, last_step = self._columnar_count_and_last_step(name, spec)
-        hot_count = 0
-        if name in self._hot_columns:
-            if last_step is None:
-                hot_count = len(self._hot_columns[name]["indices"])
-            else:
-                hot_count = sum(1 for step in self._hot_columns[name]["indices"] if step > last_step)
-        rows = columnar_count + hot_count
-        self._rows_cache[name] = rows
-        return rows
+        count, step, hot = self._tail_position(name, spec)
+        if not count:
+            raise IndexError(f"index -1 out of range for metric {name} in run {self._run_name}")
+        if hot is not None:
+            dtype = object if spec is None or spec["dtype"] == JSONL_DTYPE else _value_dtype(spec["dtype"])
+            values = _values_array(hot["values"][-1:], dtype)
+        elif "values" in spec:
+            values = _sequence_array(spec, count - 1, 1, indices=[step])
+        else:
+            values = self._read_value_slice(name, spec, count - 1, 1)
+            if not len(values):
+                raise _ManifestStale(name)
+        return np.uint32(step), self._convert_values(name, values, "standard")[0], count
 
     def _probe_metric_count(self, name, spec):
         if spec.get("indices") != "indices":
