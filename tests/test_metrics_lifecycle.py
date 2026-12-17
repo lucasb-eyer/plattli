@@ -4,7 +4,7 @@ from threading import Barrier
 import pytest
 
 from plattli import CompactingWriter, DirectWriter, Reader
-from plattli.metrics import BatchError, Metrics
+from plattli.metrics import BatchError
 
 
 def _start(path, seed=1):
@@ -22,8 +22,9 @@ def _check_loss(db, steps, values):
     assert y.tolist() == values
 
 
-def test_append_hot_row(tmp_path):
-    with CompactingWriter(tmp_path / "a", step=2, hotsize=10, config={}) as writer, Metrics(tmp_path) as db:
+def test_append_hot_row(metrics_factory, tmp_path):
+    with (CompactingWriter(tmp_path / "a", step=2, hotsize=10, config={}) as writer,
+          metrics_factory(tmp_path) as db):
         writer.write(loss=1.0)
         writer.end_step()
         _check_loss(db, [2], [1.0])
@@ -34,11 +35,11 @@ def test_append_hot_row(tmp_path):
 
 
 @pytest.mark.parametrize("zipped", [False, True])
-def test_finish_changes_config_and_names(tmp_path, zipped):
+def test_finish_changes_config_and_names(metrics_factory, tmp_path, zipped):
     writer = _start(tmp_path / "a")
     _start(tmp_path / "b").finish()
     _start(tmp_path / "c").finish()
-    with Metrics(tmp_path) as db:
+    with metrics_factory(tmp_path) as db:
         before = db.info(["a", "b"])["a"]
         assert before["metrics"] == ["loss"]
         assert before["config"] == {"seed": 1}
@@ -53,7 +54,7 @@ def test_finish_changes_config_and_names(tmp_path, zipped):
             assert "seed" in db.what_varies(runs)
 
 
-def test_resume_replaces_history(tmp_path):
+def test_resume_replaces_history(metrics_factory, tmp_path):
     path = tmp_path / "a"
     writer = _start(path)
     for step, loss in [(4, 0.5), (9, 0.25)]:
@@ -61,7 +62,7 @@ def test_resume_replaces_history(tmp_path):
         writer.write(loss=loss)
         writer.end_step()
     writer.finish(zip=False)
-    with Metrics(tmp_path) as db:
+    with metrics_factory(tmp_path) as db:
         _check_loss(db, [2, 4, 9], [1.0, 0.5, 0.25])
         assert db.info(["a"])["a"]["config"] == {"seed": 1}
 
@@ -73,10 +74,10 @@ def test_resume_replaces_history(tmp_path):
             assert db.info(["a"])["a"]["config"] == reader.config() == {"seed": 2}
 
 
-def test_replace_archive_keeping_manifest(tmp_path):
+def test_replace_archive_keeping_manifest(metrics_factory, tmp_path):
     _start(tmp_path / "a").finish()
     _start(tmp_path / "b", seed=2).finish()
-    with Metrics(tmp_path) as db:
+    with metrics_factory(tmp_path) as db:
         before = db.info(["a"])["a"]
         (tmp_path / "b/metrics.plattli").replace(tmp_path / "a/metrics.plattli")
         after = db.info(["a"])["a"]
@@ -85,11 +86,11 @@ def test_replace_archive_keeping_manifest(tmp_path):
         assert after["config"] == {"seed": 2}
 
 
-def test_move_to_hidden_root(tmp_path):
+def test_move_to_hidden_root(metrics_factory, tmp_path):
     visible, hidden = tmp_path / "live", tmp_path / "archive"
     _start(visible / "a").finish()
     hidden.mkdir()
-    with Metrics(visible, hidden_roots=[hidden]) as db:
+    with metrics_factory(visible, hidden_roots=[hidden]) as db:
         assert db.runs() == ["a"]
         _check_loss(db, [2], [1.0])
         (visible / "a").rename(hidden / "a")
@@ -99,12 +100,12 @@ def test_move_to_hidden_root(tmp_path):
         assert db.runs() == []
 
 
-def test_duplicate_before_and_after_listing(tmp_path):
+def test_duplicate_before_and_after_listing(metrics_factory, tmp_path):
     left, right = tmp_path / "left", tmp_path / "right"
     _start(left / "a").finish(zip=False)
     _start(right / "a", seed=2).finish()
     for visible, hidden in [(left, right), (right, left)]:
-        with Metrics(visible, hidden_roots=[hidden]) as db:
+        with metrics_factory(visible, hidden_roots=[hidden]) as db:
             for warm in (False, True):
                 if warm:
                     assert db.runs() == ["a"]
@@ -113,7 +114,7 @@ def test_duplicate_before_and_after_listing(tmp_path):
                 assert error.value.errors[0]["code"] == "ambiguous_run"
 
 
-def test_old_read_cannot_undo_refresh(tmp_path, monkeypatch):
+def test_old_read_cannot_undo_refresh(metrics_factory, tmp_path, monkeypatch):
     visible, hidden = tmp_path / "live", tmp_path / "archive"
     writer = _start(visible / "a")
     hidden.mkdir()
@@ -128,7 +129,7 @@ def test_old_read_cannot_undo_refresh(tmp_path, monkeypatch):
         return sample
 
     monkeypatch.setattr(Reader, "tail", pause_old_read)
-    with Metrics(visible, hidden_roots=[hidden]) as db, ThreadPoolExecutor(1) as pool:
+    with metrics_factory(visible, hidden_roots=[hidden]) as db, ThreadPoolExecutor(1) as pool:
         assert db.runs() == ["a"]
         (visible / "a").rename(hidden / "a")
         old = pool.submit(db.tail, ["a"], ["loss"])

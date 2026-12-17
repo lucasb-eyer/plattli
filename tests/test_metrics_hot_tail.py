@@ -22,8 +22,8 @@ def live(tmp_path):
 
 @pytest.mark.parametrize("workers", [1, 4])
 @pytest.mark.parametrize("budget,policy", [(3, "exclude"), (4, "include")])
-def test_auto_uses_distinct_run_width_before_scheduling(live, workers, budget, policy):
-    with Metrics(live, workers=workers, hot_tail_metric_budget=budget) as db:
+def test_auto_uses_distinct_run_width_before_scheduling(metrics_factory, live, workers, budget, policy):
+    with metrics_factory(live, workers=workers, hot_tail_metric_budget=budget) as db:
         runs = ["b", "a", "b"]
         tail = db.tail(runs, ["loss"], hot_tail="auto")
         values = db.values(runs, ["loss"], hot_tail="auto")
@@ -44,6 +44,18 @@ def test_auto_uses_distinct_run_width_before_scheduling(live, workers, budget, p
         assert issues[0]["code"] == "index_out_of_range"
 
 
+def test_explicit_policies_and_auto_with_missing_runs(metrics_factory, live):
+    with metrics_factory(live, hot_tail_metric_budget=0) as db:
+        assert db.tail(["a", "b"], "loss")["a"]["loss"] == (9, 1, 3)
+        assert db.tail(["a", "b"], "loss", hot_tail="exclude")["a"]["loss"] == (4, 2, 2)
+        assert db.values("a", "loss", hot_tail="auto")["a"]["loss"] == (4, 2)
+        result, issues = db.tail(["missing", "a", "a"], "loss", hot_tail="auto", errors="collect")
+        assert result == {"a": {"loss": (4, 2, 2)}}
+        assert [e["code"] for e in issues] == ["run_not_found"]
+        with pytest.raises(ValueError):
+            db.tail("a", "loss", hot_tail="sometimes")
+
+
 def test_explicit_policies_and_single_run_auto_need_one_reader(live, monkeypatch):
     opened = []
     original = Reader.__init__
@@ -54,15 +66,11 @@ def test_explicit_policies_and_single_run_auto_need_one_reader(live, monkeypatch
 
     monkeypatch.setattr(Reader, "__init__", record)
     with Metrics(live, hot_tail_metric_budget=0) as db:
-        assert db.tail(["a", "b"], "loss")["a"]["loss"] == (9, 1, 3)
+        db.tail(["a", "b"], "loss")
         assert len(opened) == 2
-        assert db.tail(["a", "b"], "loss", hot_tail="exclude")["a"]["loss"] == (4, 2, 2)
+        db.tail(["a", "b"], "loss", hot_tail="exclude")
         assert len(opened) == 4
-        assert db.values("a", "loss", hot_tail="auto")["a"]["loss"] == (4, 2)
+        db.values("a", "loss", hot_tail="auto")
         assert len(opened) == 5
-        result, issues = db.tail(["missing", "a", "a"], "loss", hot_tail="auto", errors="collect")
+        db.tail(["missing", "a", "a"], "loss", hot_tail="auto", errors="collect")
         assert len(opened) == 7
-        assert result == {"a": {"loss": (4, 2, 2)}}
-        assert [e["code"] for e in issues] == ["run_not_found"]
-        with pytest.raises(ValueError):
-            db.tail("a", "loss", hot_tail="sometimes")
