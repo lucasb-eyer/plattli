@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from plattli import Reader
-from plattli._dataset import _Dataset, _RunError
+from plattli._dataset import _Dataset, RunError
 
 
 def _directory(path, value="dir"):
@@ -23,7 +23,7 @@ def _archive(path):
 
 
 def _error(db, run, code):
-    with pytest.raises(_RunError) as err:
+    with pytest.raises(RunError) as err:
         db.read(run, Reader.config)
     assert err.value.code == code
 

@@ -30,6 +30,12 @@ from .writer import (
 )
 
 
+def _numpy_dtype(dtype):
+    if dtype is None:
+        raise TypeError("dtype must be 'standard', 'storage', or a NumPy dtype")
+    return np.dtype(dtype)
+
+
 def _values_array(values, dtype):
     if dtype is object:
         # np.asarray expands equal-length JSON lists into extra dimensions.
@@ -862,13 +868,15 @@ class Reader:
         if self._hot_columns is not None:
             return self._hot_has_file
         self._ensure_manifest()
-        self._hot_columns = {}
-        self._hot_has_file = False
-        if self.exclude_hot:
-            return False
         # Writers remove their hot logs before publishing finalized row metadata.
-        if self.kind != "dir" or self._run_rows is not None:
+        if self.exclude_hot or self.kind != "dir" or self._run_rows is not None:
+            self._hot_columns = {}
+            self._hot_has_file = False
             return False
+        # Publish only a complete snapshot. A failed read must not leave an
+        # empty or partial hot tail for the next metric on the same reader.
+        columns = {}
+        has_file = False
         rows = {}
 
         def merge_file(filename):
@@ -878,32 +886,38 @@ class Reader:
             except FileNotFoundError:
                 return False  # A completed compaction may unlink its transient file here.
             for row in entries:
-                rows.setdefault(int(row["step"]), row)  # Read active first; it wins on overlap.
+                try:
+                    step = int(row["step"])
+                except KeyError as exc:
+                    raise ValueError(f"Missing step in {hot_path}") from exc
+                rows.setdefault(step, row)  # Read active first, it wins on overlap.
             return True
 
         # Capture active rows before rotation can move them to the compacting log.
         # If compaction retires either snapshot, the later column read covers it.
         for filename in (HOT_FILENAME, HOT_COMPACTING_FILENAME):
-            self._hot_has_file |= merge_file(filename)
+            has_file |= merge_file(filename)
         for step, row in sorted(rows.items()):
             for name, value in row.items():
                 if name == "step":
                     continue
-                col = self._hot_columns.get(name)
+                col = columns.get(name)
                 if col is None:
                     _validate_metric_name(name, self._run_name)
                     col = {"indices": [], "values": []}
-                    self._hot_columns[name] = col
+                    columns[name] = col
                 col["indices"].append(step)
                 col["values"].append(value)
-        names = list(self._hot_columns)
+        names = list(columns)
         names.extend(name for name, spec in self._manifest.items()
-                     if spec.get("indices") == [] and name not in self._hot_columns)
+                     if spec.get("indices") == [] and name not in columns)
         if names:
             # Hot-only columns have no missing old file to reveal a promotion. They
             # can also disappear from the hot snapshot after moving into columns,
             # leaving a stale empty index spec even when no hot files remain.
             self._check_storage_metadata(names)
+        self._hot_columns = columns
+        self._hot_has_file = has_file
         return self._hot_has_file
 
     def _missing_columnar_is_empty(self):
@@ -1320,9 +1334,7 @@ class Reader:
             else:
                 return values
         else:
-            if dtype is None:
-                raise TypeError("dtype must be 'standard', 'storage', or a NumPy dtype")
-            target = np.dtype(dtype)
+            target = _numpy_dtype(dtype)
         if source == target:
             return values
         if target.kind in "iu" and not np.can_cast(source, target, casting="safe"):

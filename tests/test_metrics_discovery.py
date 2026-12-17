@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from plattli._dataset import _Dataset, _RunError
+from plattli._dataset import _Dataset, RunError
 
 
 def _run(path):
@@ -48,7 +48,7 @@ def test_discovery_lazy_visible_hidden_and_exact_prefix(tmp_path, monkeypatch):
     assert db.runs(prefix="a/1", include_hidden=True) == ["a/1"]
     assert db.runs(prefix="b", include_hidden=True) == ["b"]
     assert not any(p.is_relative_to(visible) for p in scans)
-    with pytest.raises(_RunError) as error:
+    with pytest.raises(RunError) as error:
         db.runs(include_hidden=True)
     assert error.value.code == "ambiguous_run"
 
@@ -134,7 +134,7 @@ def test_incomplete_scan_fails_and_retries(tmp_path, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr(os, "scandir", denied)
-        with pytest.raises(_RunError, match="no access") as error:
+        with pytest.raises(RunError, match="no access") as error:
             db.runs()
         assert error.value.code == "incomplete_scan"
     assert db.runs() == ["a", "b"]
@@ -189,7 +189,7 @@ def test_warm_lookup_still_probes_all_roots_and_fresh_archives(tmp_path, monkeyp
     scans = _scans(monkeypatch)
     assert db.read("r", lambda reader: reader.kind) == "zip"
     _run(hidden / "r")
-    with pytest.raises(_RunError) as error:
+    with pytest.raises(RunError) as error:
         db.read("r", lambda reader: reader.kind)
     assert error.value.code == "ambiguous_run"
     assert not scans
@@ -202,6 +202,6 @@ def test_archive_and_live_directory_do_not_trigger_hidden_lookup(tmp_path):
     _run(hidden / "r")
     db = _Dataset(visible, hidden_roots=[hidden])
     assert db.runs() == ["r"]
-    with pytest.raises(_RunError) as error:
+    with pytest.raises(RunError) as error:
         db.runs(include_hidden=True)
     assert error.value.code == "ambiguous_run"

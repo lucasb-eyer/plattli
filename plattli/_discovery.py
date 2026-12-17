@@ -6,7 +6,7 @@ import stat
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
-from ._dataset import _RunError, _mode, _validate_id
+from ._dataset import RunError, _has_sibling_archive, _mode, _validate_id
 
 
 def _under(name, prefix):
@@ -107,14 +107,14 @@ class _Index:
                             if not any(_under(name, h) for h in hides):
                                 self._add(found, name, roots is self.hidden_roots)
         except OSError as exc:
-            raise _RunError("incomplete_scan", f"Could not list runs: {exc}") from exc
+            raise RunError("incomplete_scan", f"Could not list runs: {exc}") from exc
 
     def _add(self, found, name, include_hidden):
         if name in found:
             # A cached visible ID may already have moved to a hidden root.
             try:
                 self.resolve(name, include_hidden)
-            except _RunError as exc:
+            except RunError as exc:
                 if exc.code != "run_not_found":
                     raise
                 found.discard(name)
@@ -132,7 +132,7 @@ class _Index:
             current = root
             for part in rel.split("/"):
                 current /= part
-                if current == path and (depth == 1 or part not in ("metrics", path.parent.name)):
+                if current == path and _has_sibling_archive(root, path):
                     try:
                         if not self._excluded(rel + ".plattli") and stat.S_ISREG(os.lstat(f"{path}.plattli").st_mode):
                             names.append(rel)
@@ -158,6 +158,7 @@ class _Index:
         descend = self.max_depth is None or depth < self.max_depth
         archives = ("metrics.plattli", path.name + ".plattli")
         is_run = False
+        sibling = len(names)
         named = []
         with os.scandir(path) as entries:
             for item in entries:
@@ -182,6 +183,8 @@ class _Index:
                     named.append(child.removesuffix(".plattli"))
                 elif item.is_dir(follow_symlinks=False):
                     children.append((root, child, False))
-        if is_run or names:
+        # A sibling r.plattli can coexist with runs under r/. Only an
+        # in-directory marker ends descent, including on targeted refresh.
+        if is_run or len(names) > sibling:
             return names or [rel], []
-        return named, children
+        return names + named, children

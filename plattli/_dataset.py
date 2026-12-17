@@ -6,7 +6,7 @@ from pathlib import Path
 from .reader import Reader
 
 
-class _RunError(Exception):
+class RunError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
@@ -15,7 +15,7 @@ class _RunError(Exception):
 def _validate_id(run_id):
     if (not isinstance(run_id, str) or "\\" in run_id or "\0" in run_id
             or Path(run_id).drive or any(part in ("", ".", "..") for part in run_id.split("/"))):
-        raise _RunError("invalid_run_id", f"Invalid run ID: {run_id!r}")
+        raise RunError("invalid_run_id", f"Invalid run ID: {run_id!r}")
 
 
 def _roots(paths):
@@ -44,6 +44,11 @@ def _marker(path):
     return mode
 
 
+def _has_sibling_archive(root, run):
+    # Inside a run these names identify its archive, not a child run.
+    return run.parent == root or run.name not in ("metrics", run.parent.name)
+
+
 def _entries(root, run_id):
     run = root
     for part in run_id.split("/"):
@@ -54,9 +59,11 @@ def _entries(root, run_id):
         if not stat.S_ISDIR(mode):
             break
     if run == root / run_id:
-        archives = [run.with_name(run.name + ".plattli")]
+        archives = [run.with_name(run.name + ".plattli")] if _has_sibling_archive(root, run) else []
         if stat.S_ISDIR(mode):
-            archives.extend((run / "metrics.plattli", run / (run.name + ".plattli")))
+            archives.append(run / "metrics.plattli")
+            if run.name != "metrics":
+                archives.append(run / (run.name + ".plattli"))
         elif run.suffix == ".plattli" and mode:
             archives.append(run)
         found = [(root, path, "zip") for path in archives if _marker(path)]
@@ -105,19 +112,23 @@ class _Dataset:
         return self._read(run_id, Reader.manifest, True, roots)[0]
 
     def _find(self, run_id, roots):
-        # A move between two probes can look like a duplicate. Confirm it
-        # and distinguish damaged runs from two readable owners.
+        # A move or finalization between probes can look like a duplicate
+        # or a miss. Confirm either before changing the visible listing.
         for _ in range(2):
             matches = [entry for root in roots for entry in _entries(root, run_id)]
-            if not matches:
-                raise _RunError("run_not_found", f"No such run: {run_id!r}")
             if len(matches) == 1:
                 return matches[0]
+        if not matches:
+            raise RunError("run_not_found", f"No such run: {run_id!r}")
         for _, path, kind in matches:
             with Reader(path, kind=kind) as reader:
                 reader.manifest()
         paths = ", ".join(str(path) for _, path, _ in matches)
-        raise _RunError("ambiguous_run", f"Multiple owners of {run_id!r}: {paths}")
+        raise RunError("ambiguous_run", f"Multiple owners of {run_id!r}: {paths}")
+
+    def replaced(self, run_id, reader):
+        _, path, kind = self._find(run_id, self._all_roots)
+        return (path, kind) != (reader.root, reader.kind)
 
     def read(self, run_id, operation, *, exclude_hot=False):
         return self._read(run_id, operation, exclude_hot, self._all_roots)[1]
@@ -134,7 +145,7 @@ class _Dataset:
                 if root in self.hidden_roots:
                     self._index.discard(run_id, snapshot)
                 return root, result
-            except _RunError as exc:
+            except RunError as exc:
                 if exc.code == "run_not_found":
                     self._index.discard(run_id, snapshot)
                 raise
@@ -142,4 +153,4 @@ class _Dataset:
                 # Finalization can remove the live directory during a read.
                 if not attempt and isinstance(exc, (FileNotFoundError, NotADirectoryError)):
                     continue
-                raise _RunError("run_read_failed", f"Failed to read {run_id!r}: {exc}") from exc
+                raise RunError("run_read_failed", f"Failed to read {run_id!r}: {exc}") from exc
