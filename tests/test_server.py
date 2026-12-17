@@ -64,3 +64,12 @@ def test_metadata_and_maintenance(tmp_path):
             request(api, "POST", "/api/runs/info", bad, status=400)
         with api.dispatch("POST", "/api/runs/info", body=b"{") as (status, _, data):
             assert status == 400 and json.loads(data)["error"]["code"] == "invalid_request"
+
+
+def test_count_and_hot_policy_validation(tmp_path):
+    with Metrics(tmp_path) as db:
+        api = MetricsAPI(db)
+        for invalid in ({"include_count": 1}, {"include_count": True, "index": 0},
+                        {"index": False}, {"hot_tail": "cold"}, {"hot_metric_count": -1}):
+            body = {"runs": ["r"], "metrics": ["loss"], **invalid}
+            request(api, "POST", "/api/runs/values", body, status=400)

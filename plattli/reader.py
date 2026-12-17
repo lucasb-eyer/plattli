@@ -36,6 +36,57 @@ def _numpy_dtype(dtype):
     return np.dtype(dtype)
 
 
+def _convert_values(name, values, dtype, spec=None):
+    if isinstance(dtype, str) and dtype == "storage":
+        return values
+    source = getattr(values, "dtype", np.dtype(object))
+    if isinstance(dtype, str) and dtype == "standard":
+        if source.kind in "iu":
+            if source.kind == "u" and source.itemsize == 8:
+                if values.size and int(values.max()) > 0x7FFFFFFFFFFFFFFF:
+                    return values.astype(object)
+                if source.isnative:
+                    return values.view(np.int64)
+            elif source.itemsize == 8 and source.isnative:
+                return values
+            return values.astype(np.int64, copy=False)
+        elif source.kind == "f" and source.itemsize < 4:
+            target = np.dtype(np.float32)
+        else:
+            return values
+    else:
+        target = _numpy_dtype(dtype)
+    if source == target:
+        return values
+    if target.kind in "iu" and not np.can_cast(source, target, casting="safe"):
+        if (source.kind == "O" and spec is not None
+                and (spec.get("dtype") == "i128" or spec.get("values") == "sequence")):
+            values = np.asarray(values, dtype=object)
+        elif source.kind not in "biuf":
+            raise TypeError(f"cannot convert {source} values to {target} for metric {name}")
+        if np.size(values):
+            if source.kind == "f":
+                if not np.isfinite(values).all():
+                    raise ValueError(f"nonfinite values cannot be converted to {target} for metric {name}")
+                if not np.equal(values, np.trunc(values)).all():
+                    raise ValueError(f"fractional values cannot be converted to {target} for metric {name}")
+            limits = np.iinfo(target)
+            # Python ints keep comparisons exact at signed/unsigned 64-bit bounds,
+            # where NumPy mixed-type comparisons can round through float64.
+            source_limits = np.iinfo(source) if source.kind in "iu" else None
+            below = (source_limits is None or source_limits.min < limits.min) and int(values.min()) < limits.min
+            above = (source_limits is None or source_limits.max > limits.max) and int(values.max()) > limits.max
+            if below or above:
+                raise OverflowError(f"values do not fit {target} for metric {name}; request a wider dtype or dtype='storage'")
+    if source.kind in "iu" and target.kind in "iu" and source.itemsize == target.itemsize and source.byteorder == target.byteorder:
+        # Checked signedness changes preserve the bit pattern. In particular,
+        # standard uint64 reads need a bounds scan but no second large buffer.
+        return values.view(target)
+    if not hasattr(values, "astype"):
+        return np.asarray(values).astype(target)[()]
+    return values.astype(target, copy=False)
+
+
 def _values_array(values, dtype):
     if dtype is object:
         # np.asarray expands equal-length JSON lists into extra dimensions.
@@ -1316,54 +1367,7 @@ class Reader:
         return selected[0]
 
     def _convert_values(self, name, values, dtype):
-        if isinstance(dtype, str) and dtype == "storage":
-            return values
-        source = getattr(values, "dtype", np.dtype(object))
-        if isinstance(dtype, str) and dtype == "standard":
-            if source.kind in "iu":
-                if source.kind == "u" and source.itemsize == 8:
-                    if values.size and int(values.max()) > 0x7FFFFFFFFFFFFFFF:
-                        return values.astype(object)
-                    if source.isnative:
-                        return values.view(np.int64)
-                elif source.itemsize == 8 and source.isnative:
-                    return values
-                return values.astype(np.int64, copy=False)
-            elif source.kind == "f" and source.itemsize < 4:
-                target = np.dtype(np.float32)
-            else:
-                return values
-        else:
-            target = _numpy_dtype(dtype)
-        if source == target:
-            return values
-        if target.kind in "iu" and not np.can_cast(source, target, casting="safe"):
-            if (source.kind == "O" and name in self._manifest
-                    and (self._manifest[name].get("dtype") == "i128" or self._manifest[name].get("values") == "sequence")):
-                values = np.asarray(values, dtype=object)
-            elif source.kind not in "biuf":
-                raise TypeError(f"cannot convert {source} values to {target} for metric {name}")
-            if np.size(values):
-                if source.kind == "f":
-                    if not np.isfinite(values).all():
-                        raise ValueError(f"nonfinite values cannot be converted to {target} for metric {name}")
-                    if not np.equal(values, np.trunc(values)).all():
-                        raise ValueError(f"fractional values cannot be converted to {target} for metric {name}")
-                limits = np.iinfo(target)
-                # Python ints keep comparisons exact at signed/unsigned 64-bit bounds,
-                # where NumPy mixed-type comparisons can round through float64.
-                source_limits = np.iinfo(source) if source.kind in "iu" else None
-                below = (source_limits is None or source_limits.min < limits.min) and int(values.min()) < limits.min
-                above = (source_limits is None or source_limits.max > limits.max) and int(values.max()) > limits.max
-                if below or above:
-                    raise OverflowError(f"values do not fit {target} for metric {name}; request a wider dtype or dtype='storage'")
-        if source.kind in "iu" and target.kind in "iu" and source.itemsize == target.itemsize and source.byteorder == target.byteorder:
-            # Checked signedness changes preserve the bit pattern. In particular,
-            # standard uint64 reads need a bounds scan but no second large buffer.
-            return values.view(target)
-        if not hasattr(values, "astype"):
-            return np.asarray(values).astype(target)[()]
-        return values.astype(target, copy=False)
+        return _convert_values(name, values, dtype, getattr(self, "_manifest", {}).get(name))
 
     @_retry_stale_manifest
     def metric_value_bytes(self, name):

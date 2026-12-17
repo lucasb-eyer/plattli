@@ -5,8 +5,11 @@ import re
 from contextlib import contextmanager
 from urllib.parse import parse_qs
 
+import numpy as np
+
 from ._http import make_server
-from .metrics import RunError
+from ._numeric import DTYPE_TO_NUMPY
+from .metrics import RunError, _config, _info, _varying
 
 __all__ = ("MetricsAPI", "make_server")
 
@@ -16,6 +19,7 @@ _ROUTES = {
     "health": ("GET", "/health", "Liveness check. GET and HEAD return 204."),
     "runs": ("GET", "/runs", "List run IDs. Filter by path prefix and set include_hidden=1 to include hidden runs."),
     "run_info": ("POST", "/runs/info", "Send runs to read configs, metric names, approximate rows and manifest versions."),
+    "run_values": ("POST", "/runs/values", "Send runs and metrics. index defaults to -1. Set include_count=true for a latest sample and its observation count."),
     "what_varies": ("POST", "/runs/what_varies", "Send runs to compare top-level config fields across successful reads."),
     "refresh": ("POST", "/refresh", "Refresh visible discovery. Optionally send prefixes to rescan selected subtrees."),
     "drop_runs": ("POST", "/cache/drop-runs", "Recheck the selected runs. Fresh readers retain no cached metadata."),
@@ -30,7 +34,7 @@ class _RequestError(Exception):
 
 
 def _json(value, status=200, **headers):
-    data = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    data = json.dumps(value, allow_nan=False, separators=(",", ":")).encode()
     return status, {"Content-Type": "application/json", **headers}, data
 
 
@@ -46,6 +50,60 @@ def _names(body, field):
 
 def _error(problem):
     return {"code": problem["code"], "message": problem["message"]}
+
+
+def _flag(body, name, default=False):
+    value = body.get(name, default)
+    if not isinstance(value, bool):
+        raise _RequestError(f"{name} must be a boolean.")
+    return value
+
+
+_STORAGE = {np.dtype(value): key for key, value in DTYPE_TO_NUMPY.items()}
+
+
+def _sample(reader, name, *, dtype, index, count, include_dtype):
+    if count:
+        step, value, size = reader.tail(name, dtype=dtype)
+    else:
+        step, value = reader.metric(name, idx=index, dtype=dtype)
+    sample = {"step": int(step)}
+    if count:
+        sample["count"] = size
+    if include_dtype:
+        # JSON numbers and raw i128 both arrive as Python scalars.
+        storage = reader.manifest().get(name, {}).get("dtype", "jsonl")
+        sample["dtype"] = _STORAGE[value.dtype] if isinstance(value, np.generic) else storage
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, int) and abs(value) >= 2**53:
+        value, sample["encoding"] = str(value), "decimal_int"
+    elif isinstance(value, float) and not np.isfinite(value):
+        value, sample["encoding"] = str(value), "nonfinite_float"
+    elif value is not None and not isinstance(value, (int, float)):
+        # Isolate malformed structured data before serializing other runs.
+        json.dumps(value, allow_nan=False, ensure_ascii=False).encode()
+    sample["value"] = value
+    return sample
+
+
+def _values(db, body, runs, policy):
+    names = _names(body, "metrics")
+    index = body.get("index", -1)
+    count = _flag(body, "include_count")
+    if type(index) is not int or (count and index != -1):
+        raise _RequestError("index must be an integer and include_count requires index=-1.")
+    results, errors = db._metrics(runs, names, _sample, "storage", "collect", policy,
+                                  index=index, count=count, include_dtype=_flag(body, "include_dtype"))
+    rows = {r: {"values": results[r]} if r in results else {} for r in runs}
+    for problem in errors:
+        row = rows[problem["run"]]
+        if "metric" not in problem:
+            row["error"] = _error(problem)
+        else:
+            row["values"][problem["metric"]] = {"error": problem["code"], "message": problem["message"]}
+    resolved = next(iter(results.hot_tail.values()), "include" if policy == "auto" else policy)
+    return _json(rows, **{"X-Plattli-Hot-Tail": resolved})
 
 
 class MetricsAPI:
@@ -66,6 +124,8 @@ class MetricsAPI:
         """Return the enabled links and capabilities for composition by a host."""
         links = {name: self.prefix + path for path, (name, _) in self._routes.items()}
         capabilities = dict.fromkeys(links, True)
+        if "run_values" in links:
+            capabilities.update(run_value_encodings=True, run_value_count=True)
         if "run_info" in links:
             capabilities["run_info_batch"] = True
         links.update(documentation=self.prefix + "/doc", api_catalog="/.well-known/api-catalog")
@@ -137,6 +197,17 @@ class MetricsAPI:
             self.db.refresh(prefixes=prefixes)
             return _json(self._listing())
         runs = _names(body, "runs")
+        if name == "run_values":
+            policy = body.get("hot_tail", "include")
+            if policy not in ("auto", "include", "exclude"):
+                raise _RequestError("Invalid hot_tail policy.")
+            if "hot_metric_count" in body:
+                width = body["hot_metric_count"]
+                if type(width) is not int or width < 0:
+                    raise _RequestError("Expected a non-negative hot_metric_count.")
+                if policy == "auto":
+                    policy = "exclude" if width > self.db._budget else "include"
+            return _values(self.db, body, runs, policy)
         if name == "drop_runs":
             if not runs:
                 raise _RequestError("Expected at least one run.")
@@ -146,14 +217,24 @@ class MetricsAPI:
                 if error["code"] != "run_not_found":
                     raise RunError(error["code"], error["message"])
             return _json({"dropped": [], "missing": [e["run"] for e in errors]})
-        if name == "what_varies":
-            varying, failures = self.db.what_varies(runs, errors="collect")
-            return _json({"varying": varying, "errors": {e["run"]: _error(e) for e in failures}})
+        field = "config" if name == "what_varies" else body.get("field", "info")
+        if field not in ("info", "config", "metric_count"):
+            raise _RequestError("Unknown info field.")
 
-        info, failures = self.db.info(runs, errors="collect")
+        def describe(run, reader):
+            if field == "metric_count":
+                return len(reader.manifest()), []
+            value, _ = (_config if field == "config" else _info)(run, reader)
+            # A malformed config must not make the entire response unencodable.
+            json.dumps(value if field == "config" else value["config"], allow_nan=False)
+            return value, []
+
+        info, failures = self.db._batch(runs, describe, "collect")
+        if name == "what_varies":
+            return _json({"varying": _varying(info), "errors": {e["run"]: _error(e) for e in failures}})
         problems = {e["run"]: _error(e) for e in failures}
         return _json({run: {"ok": False, "error": problems[run]} if run in problems
-                      else {"ok": True, "info": info[run]} for run in runs})
+                      else {"ok": True, field: info[run]} for run in runs})
 
     def _listing(self, prefixes=None, include_hidden=False):
         index = self.db._dataset._index

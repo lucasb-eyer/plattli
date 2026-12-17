@@ -1,4 +1,4 @@
-"""Query independent metrics across runs in a local dataset."""
+"""Query independent metrics across runs in a local or remote dataset."""
 
 import hashlib
 import json
@@ -54,6 +54,13 @@ def _info(run, reader):
     }, []
 
 
+def _config(run, reader):
+    value = reader.config()
+    if not isinstance(value, dict):
+        raise ValueError("Expected a JSON object for the run config")
+    return value, []
+
+
 def _varying(configs):
     varying = {}
     for key in sorted(set().union(*(config.keys() for config in configs.values()))):
@@ -75,7 +82,20 @@ class Metrics:
     """Query a dataset by exact run ID. Listing and refreshing are optional."""
 
     def __init__(self, root=None, *, roots=None, hidden_roots=(), max_depth=2, exclude=(),
-                 hide_prefixes=(), workers=8, hot_tail_metric_budget=4096):
+                 hide_prefixes=(), workers=8, hot_tail_metric_budget=4096, chunk_size=256, timeout=60):
+        self._closed = False
+        self._remote = None
+        if isinstance(root, str) and root.startswith(("http://", "https://")):
+            if (roots is not None or hidden_roots or exclude or hide_prefixes or max_depth != 2
+                    or workers != 8 or hot_tail_metric_budget != 4096):
+                raise ValueError("Configure dataset and worker options on the server")
+            from ._remote import _Remote
+
+            self._remote = _Remote(root, chunk_size, timeout)
+            return
+        if chunk_size != 256 or timeout != 60:
+            raise ValueError("chunk_size and timeout are only available for HTTP")
+
         if (not isinstance(hot_tail_metric_budget, int) or isinstance(hot_tail_metric_budget, bool)
                 or hot_tail_metric_budget < 0):
             raise ValueError("hot_tail_metric_budget must be a non-negative integer")
@@ -83,7 +103,6 @@ class Metrics:
         self._dataset = _Dataset(root, roots=roots, hidden_roots=hidden_roots, max_depth=max_depth,
                                  exclude=exclude, hide_prefixes=hide_prefixes, workers=workers)
         self._source = ", ".join(map(str, self._dataset.roots + self._dataset.hidden_roots))
-        self._closed = False
 
     def __enter__(self):
         self._check_open()
@@ -94,7 +113,8 @@ class Metrics:
 
     def close(self):
         self._closed = True
-        self._dataset.close()
+        if self._remote is None:
+            self._dataset.close()
 
     def _check_open(self):
         if self._closed:
@@ -103,11 +123,15 @@ class Metrics:
     def runs(self, prefix=None, *, include_hidden=False):
         """List sorted IDs under a path prefix, scanning visible roots on first use."""
         self._check_open()
+        if self._remote:
+            return self._remote.runs(prefix, include_hidden)
         return self._dataset.runs(prefix, include_hidden)
 
     def refresh(self, prefixes=None):
         """Rescan the visible listing, optionally limiting it to selected subtrees."""
         self._check_open()
+        if self._remote:
+            return self._remote.refresh(prefixes)
         self._dataset.refresh(prefixes)
 
     def _plan_hot_tail(self, runs, bulk):
@@ -127,11 +151,14 @@ class Metrics:
                 total += size
         return ("exclude" if total > self._budget else "include"), failed
 
-    def _batch(self, runs, operation, errors, *, hot_tail=None, bulk=False):
+    def _selection(self, runs, errors):
         self._check_open()
         if errors not in ("raise", "collect"):
             raise ValueError("errors must be 'raise' or 'collect'")
-        runs = _names(runs, run_ids=True)
+        return _names(runs, run_ids=True)
+
+    def _batch(self, runs, operation, errors, *, hot_tail=None, bulk=False):
+        runs = self._selection(runs, errors)
         failed = {}
         if hot_tail == "auto" and len(runs) > 1:
             hot_tail, failed = self._plan_hot_tail(runs, bulk)
@@ -168,18 +195,16 @@ class Metrics:
 
     def info(self, runs, *, errors="raise"):
         """Return fresh configs, metric names, approximate rows and manifest metadata."""
+        if self._remote:
+            return _finish(*self._remote.metadata(self._selection(runs, errors)), errors)
         results, failures = self._batch(runs, _info, errors)
         return _finish(results, failures, errors)
 
     def what_varies(self, runs, *, errors="raise"):
         """Map differing top-level config fields to runs where each field is present."""
-        def config(run, reader):
-            value = reader.config()
-            if not isinstance(value, dict):
-                raise ValueError("Expected a JSON object for the run config")
-            return value, []
-
-        configs, failures = self._batch(runs, config, errors)
+        if self._remote:
+            return _finish(*self._remote.what_varies(self._selection(runs, errors)), errors)
+        configs, failures = self._batch(runs, _config, errors)
         return _finish(_varying(configs), failures, errors)
 
     def _metrics(self, runs, metrics, operation, dtype, errors, hot_tail, *, bulk=False, **kwargs):
@@ -188,6 +213,12 @@ class Metrics:
         if not (isinstance(dtype, str) and dtype in ("standard", "storage")):
             dtype = _numpy_dtype(dtype)
         names = _names(metrics)
+        if self._remote:
+            if bulk:
+                raise NotImplementedError("Remote columns are not yet available")
+            selected = self._selection(runs, errors)
+            index = int(kwargs["idx"]) if "idx" in kwargs else None
+            return _finish(*self._remote.samples(selected, names, dtype, hot_tail, index), errors)
 
         def read(run, reader):
             values = {}

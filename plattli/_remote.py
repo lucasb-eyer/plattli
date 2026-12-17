@@ -1,0 +1,143 @@
+"""HTTP transport for Metrics. Each call owns its requests."""
+
+import gzip
+import json
+from http.client import HTTPException
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, urlopen
+
+import numpy as np
+
+from ._dataset import RunError, _validate_id
+from ._numeric import DTYPE_TO_NUMPY
+from .metrics import _Results, _varying
+from .reader import _convert_values, _values_array
+
+
+def _sample(item, name, dtype, count):
+    value = item["value"]
+    if item.get("encoding") == "decimal_int":
+        value = int(value)
+    elif item.get("encoding") == "nonfinite_float":
+        value = float(value)
+    elif "encoding" in item:
+        raise ValueError(f"Unknown value encoding {item['encoding']}")
+    storage = item["dtype"]
+    source = object if storage == "jsonl" else DTYPE_TO_NUMPY[storage]
+    values = _values_array([value], source)
+    scalar = _convert_values(name, values, dtype, {"dtype": storage})[0]
+    sample = np.uint32(item["step"]), scalar
+    return (*sample, item["count"]) if count else sample
+
+
+class _Remote:
+    def __init__(self, url, chunk_size, timeout):
+        parsed = urlsplit(url)
+        if not parsed.hostname or parsed.query or parsed.fragment or parsed.username is not None:
+            raise ValueError("Expected an HTTP(S) API root without credentials, query or fragment")
+        if type(chunk_size) is not int or chunk_size < 1:
+            raise ValueError("chunk_size must be a positive integer")
+        if timeout is not None and (type(timeout) not in (float, int) or timeout <= 0):
+            raise ValueError("timeout must be positive or None")
+        self.url = url.rstrip("/")
+        self.chunk_size = chunk_size
+        self.timeout = timeout
+
+    def _request(self, path, body=None):
+        data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
+        request = Request(self.url + path, data, {"Content-Type": "application/json", "Accept-Encoding": "gzip"})
+        try:
+            try:
+                response = urlopen(request, timeout=self.timeout)
+            except HTTPError as exc:
+                response = exc
+            with response:
+                data = response.read()
+                if response.headers.get("Content-Encoding") == "gzip":
+                    data = gzip.decompress(data)
+                if response.status >= 400:
+                    error = json.loads(data)["error"]
+                    raise RunError(error["code"], error["message"])
+                return json.loads(data), response.headers
+        except (OSError, HTTPException, ValueError, KeyError, EOFError) as exc:
+            raise RunError("request_failed", f"{self.url}{path}: {exc}") from exc
+
+    def runs(self, prefix, include_hidden):
+        params = {"include_hidden": int(include_hidden)}
+        if prefix is not None:
+            _validate_id(prefix)
+            params["prefix"] = prefix
+        result, _ = self._request("/runs?" + urlencode(params))
+        return sorted(result["runs"])
+
+    def refresh(self, prefixes):
+        body = {}
+        if prefixes is not None:
+            from ._discovery import _prefixes
+
+            body["prefixes"] = sorted(_prefixes(prefixes))
+        self._request("/refresh", body)
+
+    def metadata(self, runs, field="info"):
+        results, errors = _Results(), []
+        for i in range(0, len(runs), self.chunk_size):
+            chunk = runs[i:i + self.chunk_size]
+            data, _ = self._request("/runs/info", {"runs": chunk, "field": field})
+            for run in chunk:
+                item = data[run]
+                if item["ok"]:
+                    results[run] = item[field]
+                else:
+                    errors.append({"source": self.url, "run": run, **item["error"]})
+        return results, errors
+
+    def what_varies(self, runs):
+        if len(runs) > self.chunk_size:
+            # A field can be constant within each chunk and differ across chunks.
+            configs, errors = self.metadata(runs, "config")
+            return _varying(configs), errors
+        if not runs:
+            return {}, []
+        data, _ = self._request("/runs/what_varies", {"runs": runs})
+        errors = [{"source": self.url, "run": r, **data["errors"][r]} for r in runs if r in data["errors"]]
+        return data["varying"], errors
+
+    def samples(self, runs, metrics, dtype, hot_tail, index):
+        results, errors = _Results(), []
+        options = {"hot_tail": hot_tail}
+        if hot_tail == "auto" and len(runs) > self.chunk_size:
+            counts, errors = self.metadata(runs, "metric_count")
+            options["hot_metric_count"] = sum(counts.values())
+            selected = list(counts)
+        else:
+            selected = runs
+        for i in range(0, len(selected), self.chunk_size):
+            chunk = selected[i:i + self.chunk_size]
+            body = {"runs": chunk, "metrics": metrics, **options, "include_dtype": True,
+                    "index": -1 if index is None else index, "include_count": index is None}
+            data, headers = self._request("/runs/values", body)
+            for run in chunk:
+                row = data[run]
+                if "error" in row:
+                    errors.append({"source": self.url, "run": run, **row["error"]})
+                    continue
+                results.hot_tail[run] = headers["X-Plattli-Hot-Tail"]
+                values = results[run] = {}
+                for name in metrics:
+                    item = row["values"][name]
+                    if "error" in item:
+                        code = item["error"]
+                        message = item.get("message", code)
+                    else:
+                        try:
+                            values[name] = _sample(item, name, dtype, index is None)
+                            continue
+                        except (TypeError, ValueError, OverflowError) as exc:
+                            code, message = "column_read_failed", str(exc)
+                    errors.append({"source": self.url, "run": run, "metric": name,
+                                   "code": code, "message": message})
+        if options.get("hot_metric_count") is not None and errors:
+            positions = {run: i for i, run in enumerate(runs)}
+            errors.sort(key=lambda e: positions[e["run"]])
+        return results, errors
