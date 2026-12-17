@@ -890,7 +890,7 @@ class Reader:
                     step = int(row["step"])
                 except KeyError as exc:
                     raise ValueError(f"Missing step in {hot_path}") from exc
-                rows.setdefault(step, row)  # Read active first, it wins on overlap.
+                rows.setdefault(step, row)  # The active log wins on overlap.
             return True
 
         # Capture active rows before rotation can move them to the compacting log.

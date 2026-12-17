@@ -4,7 +4,6 @@ import fnmatch
 import os
 import stat
 import threading
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from ._dataset import RunError, _has_sibling_archive, _mode, _validate_id
 
@@ -94,18 +93,13 @@ class _Index:
             return
         queue = [(root, p, True) for root in roots for p in prefixes]
         try:
-            with ThreadPoolExecutor(self.workers) as pool:
-                pending = set()
-                while queue or pending:
-                    while queue and len(pending) < self.workers:
-                        pending.add(pool.submit(self._directory, *queue.pop(), hides))
-                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
-                    for future in done:
-                        names, children = future.result()
-                        queue.extend(children)
-                        for name in names:
-                            if not any(_under(name, h) for h in hides):
-                                self._add(found, name, roots is self.hidden_roots)
+            while queue:
+                level, queue = queue, []
+                for names, children in self.workers.map(lambda args: self._directory(*args, hides), level, bulk=True):
+                    queue.extend(children)
+                    for name in names:
+                        if not any(_under(name, h) for h in hides):
+                            self._add(found, name, roots is self.hidden_roots)
         except OSError as exc:
             raise RunError("incomplete_scan", f"Could not list runs: {exc}") from exc
 
@@ -113,7 +107,7 @@ class _Index:
         if name in found:
             # A cached visible ID may already have moved to a hidden root.
             try:
-                self.resolve(name, include_hidden)
+                self.workers.run(self.resolve, name, include_hidden)
             except RunError as exc:
                 if exc.code != "run_not_found":
                     raise

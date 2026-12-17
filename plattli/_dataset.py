@@ -3,6 +3,7 @@
 import stat
 from pathlib import Path
 
+from ._workers import _Workers
 from .reader import Reader
 
 
@@ -96,7 +97,16 @@ class _Dataset:
         if not self._all_roots or len(set(self._all_roots)) != len(self._all_roots):
             raise ValueError("Dataset roots must be nonempty and distinct")
 
-        self._index = _Index(self.roots, self.hidden_roots, max_depth, exclude, hide_prefixes, workers, self._owner)
+        self.workers = _Workers(workers)
+        try:
+            self._index = _Index(self.roots, self.hidden_roots, max_depth, exclude, hide_prefixes,
+                                 self.workers, self._owner)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self.workers.close()
 
     def runs(self, prefix=None, include_hidden=False):
         return self._index.runs(prefix, include_hidden)

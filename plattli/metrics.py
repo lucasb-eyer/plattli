@@ -74,9 +74,14 @@ def _finish(results, failures, errors):
 class Metrics:
     """Query a dataset by exact run ID. Listing and refreshing are optional."""
 
-    def __init__(self, root=None, *, roots=None, hidden_roots=(), max_depth=2, exclude=(), hide_prefixes=()):
+    def __init__(self, root=None, *, roots=None, hidden_roots=(), max_depth=2, exclude=(),
+                 hide_prefixes=(), workers=8, hot_tail_metric_budget=4096):
+        if (not isinstance(hot_tail_metric_budget, int) or isinstance(hot_tail_metric_budget, bool)
+                or hot_tail_metric_budget < 0):
+            raise ValueError("hot_tail_metric_budget must be a non-negative integer")
+        self._budget = hot_tail_metric_budget
         self._dataset = _Dataset(root, roots=roots, hidden_roots=hidden_roots, max_depth=max_depth,
-                                 exclude=exclude, hide_prefixes=hide_prefixes)
+                                 exclude=exclude, hide_prefixes=hide_prefixes, workers=workers)
         self._source = ", ".join(map(str, self._dataset.roots + self._dataset.hidden_roots))
         self._closed = False
 
@@ -89,6 +94,7 @@ class Metrics:
 
     def close(self):
         self._closed = True
+        self._dataset.close()
 
     def _check_open(self):
         if self._closed:
@@ -104,27 +110,58 @@ class Metrics:
         self._check_open()
         self._dataset.refresh(prefixes)
 
-    def _batch(self, runs, operation, errors, *, hot_tail=None):
+    def _plan_hot_tail(self, runs, bulk):
+        # Count available columns, not just the names requested, across
+        # the entire selection. Don't retain a reader per run between passes.
+        def count(run):
+            try:
+                return self._dataset.read(run, lambda r: len(r.manifest()), exclude_hot=True)
+            except RunError as exc:
+                return {"code": exc.code, "message": str(exc)}
+
+        total, failed = 0, {}
+        for run, size in zip(runs, self._dataset.workers.map(count, runs, bulk=bulk)):
+            if isinstance(size, dict):
+                failed[run] = size
+            else:
+                total += size
+        return ("exclude" if total > self._budget else "include"), failed
+
+    def _batch(self, runs, operation, errors, *, hot_tail=None, bulk=False):
         self._check_open()
         if errors not in ("raise", "collect"):
             raise ValueError("errors must be 'raise' or 'collect'")
         runs = _names(runs, run_ids=True)
+        failed = {}
+        if hot_tail == "auto" and len(runs) > 1:
+            hot_tail, failed = self._plan_hot_tail(runs, bulk)
 
         def read(run):
+            if run in failed:
+                return run, None, [failed[run]], None
+
+            def query(reader):
+                # For a single run we can decide on the already open
+                # manifest, before this reader has touched the hot logs.
+                policy = hot_tail
+                if policy == "auto":
+                    reader.exclude_hot = len(reader.manifest()) > self._budget
+                    policy = "exclude" if reader.exclude_hot else "include"
+                value, problems = operation(run, reader)
+                return run, value, problems, policy
+
             try:
-                value, failures = self._dataset.read(run, lambda r: operation(run, r),
-                                                     exclude_hot=hot_tail == "exclude")
+                return self._dataset.read(run, query, exclude_hot=hot_tail == "exclude")
             except RunError as exc:
-                value, failures = None, [{"code": exc.code, "message": str(exc)}]
-            return run, value, failures
+                return run, None, [{"code": exc.code, "message": str(exc)}], None
 
         results = _Results()
         failures = []
-        for run, value, problems in map(read, runs):
+        for run, value, problems, policy in self._dataset.workers.map(read, runs, bulk=bulk):
             if value is not None:
                 results[run] = value
-                if hot_tail:
-                    results.hot_tail[run] = hot_tail
+                if policy:
+                    results.hot_tail[run] = policy
             for problem in problems:
                 failures.append({"source": self._source, "run": run, **problem})
         return results, failures
@@ -145,7 +182,9 @@ class Metrics:
         configs, failures = self._batch(runs, config, errors)
         return _finish(_varying(configs), failures, errors)
 
-    def _metrics(self, runs, metrics, operation, dtype, errors, **kwargs):
+    def _metrics(self, runs, metrics, operation, dtype, errors, hot_tail, *, bulk=False, **kwargs):
+        if hot_tail not in ("include", "exclude", "auto"):
+            raise ValueError("hot_tail must be 'include', 'exclude' or 'auto'")
         if not (isinstance(dtype, str) and dtype in ("standard", "storage")):
             dtype = _numpy_dtype(dtype)
         names = _names(metrics)
@@ -170,19 +209,19 @@ class Metrics:
                     failures.append({"metric": name, "code": code, "message": str(exc)})
             return values, failures
 
-        results, failures = self._batch(runs, read, errors, hot_tail="include")
+        results, failures = self._batch(runs, read, errors, hot_tail=hot_tail, bulk=bulk)
         return _finish(results, failures, errors)
 
-    def values(self, runs, metrics, index=-1, *, dtype="standard", errors="raise"):
+    def values(self, runs, metrics, index=-1, *, dtype="standard", hot_tail="include", errors="raise"):
         """Read (step, value) at one row position in each metric."""
         if not isinstance(index, Integral) or isinstance(index, bool):
             raise TypeError("index must be an integer")
-        return self._metrics(runs, metrics, Reader.metric, dtype, errors, idx=index)
+        return self._metrics(runs, metrics, Reader.metric, dtype, errors, hot_tail, idx=index)
 
-    def tail(self, runs, metrics, *, dtype="standard", errors="raise"):
+    def tail(self, runs, metrics, *, dtype="standard", hot_tail="include", errors="raise"):
         """Read (latest step, value, observation count) for each selected metric."""
-        return self._metrics(runs, metrics, Reader.tail, dtype, errors)
+        return self._metrics(runs, metrics, Reader.tail, dtype, errors, hot_tail)
 
-    def columns(self, runs, metrics, *, dtype="standard", errors="raise"):
+    def columns(self, runs, metrics, *, dtype="standard", hot_tail="include", errors="raise"):
         """Read independent (steps, values) arrays without aligning logging cadences."""
-        return self._metrics(runs, metrics, Reader.metric, dtype, errors)
+        return self._metrics(runs, metrics, Reader.metric, dtype, errors, hot_tail, bulk=True)
