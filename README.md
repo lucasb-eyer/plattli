@@ -327,11 +327,17 @@ with Metrics("/experiments") as db:
         server.serve_forever()
 ```
 
-For another HTTP framework, use `with api.dispatch(method, path, query, body)
-as (status, headers, payload):` with the raw path, query string and body bytes.
-Send the bytes or read the open file inside the context. It keeps the bulk
-response slot until delivery ends. Use `api.describe()` and `api.documentation()`
-to compose discovery and Markdown with the host's own routes.
+For another HTTP framework, pass the raw path, query string and body bytes
+to `api.dispatch()`. Send the bytes or stream the open file inside the context
+so the server keeps the bulk response slot through delivery.
+
+```python
+with api.dispatch(method, path, query, body) as (status, headers, payload):
+    send_response(status, headers, payload)
+```
+
+Use `api.describe()` and `api.documentation()` to compose discovery and
+Markdown with the host's own routes.
 
 #### Discovery and multiple roots
 

@@ -1,10 +1,10 @@
 # Plättli metrics server and Python client
 
-Revised 2026-12-17 after Part 4. Local multi-run queries are implemented for Plättli v0.25.0. HTTP, FBI delegation, aligned multi-run tables and multi-source routing remain proposals.
+Revised 2026-12-17 after Part 5. Plättli v0.25.0 added local multi-run queries. The v0.26.0 changes add the standalone server and HTTP client.
 
-**A scheduler or notebook can now poll known runs without scanning the experiment repository.** `Reader` handles one run. `Metrics` handles one dataset, possibly spread over multiple filesystem roots. The [local API](README.md#metricsroot--for-many-run-reads) works on ordinary directories and network mounts.
+**A scheduler or notebook can poll known runs without scanning the experiment repository.** `Reader` handles one run. [Metrics](README.md#metricsroot--for-many-run-reads) queries one dataset, either directly on disk or via [HTTP](README.md#remote-datasets). A dataset can span multiple filesystem roots.
 
-Next, build the HTTP adapter and remote client together against the same contract. Both servers should embed the same Plättli routes in process. Switching between `plattli-serve` and `fbi-serve` should require changing only the API URL. FBI owns plotting, shares, preferences, browser transport and the UI.
+**Next is Part 6, FBI delegation.** Mount the same Plättli routes in process so that switching between `plattli-serve` and `fbi-serve` requires changing only the API URL. Current FBI lacks the new client contract. FBI keeps plotting, shares, preferences, browser transport and the UI.
 
 ## Delivery order
 
@@ -12,7 +12,7 @@ Next, build the HTTP adapter and remote client together against the same contrac
 | --- | --- | --- |
 | 1 | Done. Added `Reader.tail()` independently of the server. | Verified counts, exact values and bounded numeric reads across compaction and archives. |
 | 2 | Done. Added local `Metrics` with direct lookup, lazy listing and bounded workers. | Tested with scans forbidden. Compared results and timing with fresh readers. |
-| 3 | Build `plattli-serve` and the remote client together. | Run the local contract tests over HTTP, including freshness, errors and resource limits. Smoke-test an installed wheel without FBI. |
+| 3 | Done. Added `plattli-serve` and `Metrics(url)`. | Verified local and HTTP parity, live updates, partial errors, slow downloads and an installed wheel without FBI. Measured the server beside the data. |
 | 4 | Switch FBI to delegation. | Run the same client suite against both servers in CI. Verify browser refresh and the plotting fast path. This completes v1. |
 | 5 | Add exact ranged `table()` locally and over HTTP. | Match `Reader.table` and measure bytes for narrow windows. |
 | 6 | Add multi-source routing. | Test duplicate owners, outages and cross-source comparison. |
@@ -27,7 +27,7 @@ from plattli.metrics import Metrics
 with Reader("/experiments/sweep/42") as r:
     step, value, count = r.tail("train/loss")
 
-db = Metrics("/experiments")  # URL support comes in the next phase
+db = Metrics("/experiments")  # or Metrics("http://127.0.0.1:8080/api")
 runs = ["sweep/42", "sweep/43"]  # supplied by a scheduler
 latest = db.tail(runs, ["train/loss", "eval/accuracy"])
 for run in runs:
@@ -48,10 +48,10 @@ db.close()
 
 ### Local implementation and HTTP parity
 
-- `plattli.metrics.Metrics` owns one private dataset and its worker pool. A string selects one ID or metric. Iterables preserve first-seen order. The HTTP client should normalize selections before sending unique names to each route.
+- Local `Metrics` owns a dataset and its worker pool. A string selects one ID or metric. Iterables preserve first-seen order. The remote client sends unique names, up to 256 distinct runs per request by default. A transport failure raises `RunError`.
 - `info` uses FBI's keys (`id`, `config`, `metrics`, `rows`, `when_exported`, `version`). Metric names and the version describe the manifest. `what_varies` compares configs directly and returns a map from each varying key to the runs with a value. Compare successful runs together even across chunks.
 - Batch errors are ordered records containing `source`, `run`, optional `metric`, `code` and `message`. Invalid IDs, including the empty string, report `invalid_run_id` per run. Invalid dtype arguments fail before any reads, even for an empty selection. Failed runs have no result. A successful run with failed metrics keeps its healthy siblings. Listing errors raise `RunError` with `.code`.
-- Tests in `tests/test_metrics*.py` cover the public contract and local resolution, scanning and worker invariants. Parameterize the public cases over local and HTTP implementations in the next phase. Keep filesystem probes and worker instrumentation local to the data host.
+- Public cases in `tests/test_metrics*.py` run locally and over loopback HTTP. The `metrics_server` fixture starts a server under `/team/api`. Replace this fixture in FBI CI. Filesystem probes and worker instrumentation stay local to the data host.
 
 ### Latest step, value and count from one read
 
@@ -84,7 +84,7 @@ runs = db.runs(prefix="sweep/42", include_hidden=True)
 - Multiple owners are ambiguous. Report `run_read_failed` for an unreadable candidate even alongside a valid copy. Only confirmed absence everywhere means `run_not_found`. Keep permissive format probes such as `is_run` separate.
 - When a move is detected, remove the obsolete visible entry. Never insert a hidden path into the visible map. Recheck a suspected duplicate against current locations before reporting it.
 
-**Discovery.** The local index stores only visible IDs. It is built on the first listing or explicit refresh. Scan hidden roots only for hidden-inclusive listings. Match the CLI's roots, depth default (2) and exclusions locally. Raw manifests, nested `plattli/` directories and named archives are discoverable. The remote server will own its root configuration. Depth, exclusions and hides govern discovery. Explicit IDs remain readable. FBI supplies hidden prefixes before the first scan and on preference changes. Preserve nested rules, pruning and targeted rescans on unhide.
+**Discovery.** The local index stores only visible IDs. It is built on the first listing or explicit refresh. Scan hidden roots only for hidden-inclusive listings. Match the CLI's roots, depth default (2) and exclusions locally. Raw manifests, nested `plattli/` directories and named archives are discoverable. The server owns its root configuration. Depth, exclusions and hides govern discovery. Explicit IDs remain readable. FBI should supply hidden prefixes before the first scan and on preference changes. Preserve nested rules, pruning and targeted rescans on unhide.
 
 `runs()` returns sorted IDs. Filter both visible and hidden results on path segment boundaries. FBI's current HTTP `prefix` only restricts hidden discovery. `db.refresh(prefixes=...)` rescans selected subtrees. Targeted scans must stop at ancestor runs just like full scans. Report incomplete scans and never present a partial index as a complete listing.
 
@@ -100,7 +100,7 @@ Open one reader per run task and share it across that run's metrics. Keep the li
 
 ### Required lifecycle tests
 
-All seven cases pass locally in `tests/test_metrics_lifecycle.py`. For each adapter, prime the relevant operations, change the data, then repeat identical calls immediately. On FBI `d2d8e1b`, resuming at step 4 reproduced the failure. The sample returned step 4 while the bundle still ended at 9 and `info` returned the old config. Use barriers for overlapping requests and avoid sleeps or manual cache drops to make fresh reads pass.
+All seven cases pass locally and over HTTP in `tests/test_metrics_lifecycle.py`. For each adapter, prime the relevant operations, change the data, then repeat identical calls immediately. On FBI `d2d8e1b`, resuming at step 4 reproduced the failure. The sample returned step 4 while the bundle still ended at 9 and `info` returned the old config. Use barriers for overlapping requests and avoid sleeps or manual cache drops to make fresh reads pass.
 
 | Change | Required observation |
 | --- | --- |
@@ -116,23 +116,23 @@ All seven cases pass locally in `tests/test_metrics_lifecycle.py`. For each adap
 
 ## Serving and embedding
 
-Put the dataset and client in `plattli.metrics` and the HTTP code in `plattli.server`. Construct one dataset and one route handler per server. Keep local calls free of HTTP and ZIP serialization. Share request validation, error translation and JSON/ZIP encoding in plain functions. A small dispatcher takes method, path, query and body and returns status, headers and bytes or a stream. The HTTP adapter owns sockets, compression and disconnects.
+Construct one local `Metrics` and one `plattli.server.MetricsAPI(db, prefix="/api", operations=None)` per server. The host owns both. Use `make_server(api)` for standalone HTTP. A host with its own adapter passes method, raw path, query string and body bytes to `api.dispatch()`. Keep its context open until the adapter has sent the status, headers and payload (bytes or file). The adapter owns sockets, compression and disconnects. Local calls skip HTTP and bundle serialization.
 
-A host can mount a prefix and select operations. Generate links, capabilities and docs from the enabled routes. Test a subset under `/team/api` with refresh and cache operations disabled. Verify that disabled routes are unreachable and absent from discovery. Leave framework-specific adapters such as FastAPI to their consumers.
+A host can mount a prefix and select operations. `api.describe()` and `api.documentation()` reflect the enabled routes. Tests verify that disabled operations are unreachable and absent from discovery. Leave framework-specific adapters to their consumers.
 
-Both servers expose the full metrics API at `/api` by default. Preserve these paths relative to the API root.
+`plattli-serve` exposes the full metrics API at `/api` by default. Preserve these paths relative to the API root when embedding in FBI.
 
 | Routes | Responsibility |
 | --- | --- |
-| `GET /runs`, `POST /runs/info`, `POST /runs/what_varies` | Listing, metadata and stored config comparisons. |
-| `POST /runs/values` | Independent samples. Implement `Metrics.tail` with `include_count=true` at `index=-1`, using `Reader.tail`. Advertise the capability. Add `count` to each successful sample only on request. Reject count requests at other indices. |
+| `GET /runs`, `POST /runs/info`, `POST /runs/what_varies` | Listing, metadata and stored config comparisons. Chunked comparisons and auto planning request just `config` or `metric_count` from the info route. |
+| `POST /runs/values` | Independent samples. `include_count=true` requires `index=-1` and uses `Reader.tail`. The client requests `include_dtype` for storage-aware casts. |
 | `POST /plattli/columns/bundle` | Ordered ZIP metadata, independent columns and per-item errors. |
 | `GET /plattli/columns/{values,indices}`, `GET /plattli/files/{run}` | Individual payloads and streaming existing archives. |
 | `POST /refresh`, `POST /cache/drop-runs`, `GET/HEAD /health` | Discovery maintenance, invalidation and liveness. |
 
 `plattli-serve` uses the standard threaded HTTP server with a `BaseHTTPRequestHandler` adapter and has no UI files. Keep loopback as default, optional TLS, opt-in browser origins, gzip and optional zstd. The API exposes configs and entire archives. The TLS flags provide no user login. Use SSH forwarding for remote notebooks by default.
 
-FBI delegates in process, rejects unknown API paths before static fallback and composes discovery, API catalog, endpoint docs and `/llms.txt`. Load the metrics docs from the installed Plättli package. Keep `/runs/series`, expression evaluation, smoothing, shares, previews, preferences, iframe transport and static fallback in FBI. Share the run-batch helper with the series handler. Exact Python reads must never pass through plotting's float conversion.
+In Part 6, delegate in process, reject unknown API paths before static fallback and compose discovery, API catalog, endpoint docs and `/llms.txt`. Load the metrics docs from the installed Plättli package. Keep `/runs/series`, expression evaluation, smoothing, shares, previews, preferences, iframe transport and static fallback in FBI. Share the run-batch helper with the series handler. Exact Python reads must never pass through plotting's float conversion.
 
 **CI contract.** Maintain one parameterized client suite in Plättli. Run it locally and over loopback against `plattli-serve`. In FBI CI, use the same suite from the matching Plättli revision against `fbi-serve` on identical fixtures. Change only the URL for remote cases. Compare every public operation, defaults, ordering, dtypes, values, counts, policy and errors. Add future methods to the suite as they ship. Keep FBI out of Plättli's runtime dependencies.
 
@@ -140,9 +140,28 @@ FBI delegates in process, rejects unknown API paths before static fallback and c
 
 Local datasets share one pool across callers with at most `W` outstanding tasks. Polls and metadata reads refill the pool as each task finishes and return results in request order. Scans and column batches run one batch at a time, consuming results in order with at most `max(1, W - 1)` slots. Single-item calls and `workers=1` run inline under the same limit.
 
-For HTTP, retain this pool and add **one ZIP response at a time per server** for column bundles and FBI series. This is a conservative starting limit to benchmark. Acquire the slot before submitting bulk work and release after delivery or disconnect. Bound outstanding bulk tasks to `max(1, W - 1)` and consume results incrementally in request order. With at least two workers, leave one available for short reads. Avoid retaining completed arrays in a list of futures. Close the pool on shutdown.
+HTTP shares this pool. `MetricsAPI` allows **one column ZIP response at a time** from assembly through delivery or disconnect. It consumes runs in request order as they finish. With at least two workers, the batch leaves one available for short reads. In Part 6, share `api.bulk_slot` with FBI series and test a blocked series response alongside a bundle and a poll.
 
-Test with a blocked large download and a second queued bundle. A small tail query must finish before the first download is released. Also block bulk computation and check that the tail can run. Verify cleanup on cancellation. One response can still be large. Measure peak resident memory through assembly, compression and slow delivery before deciding whether to spool ZIPs to disk.
+### Part 5 HTTP results, 2026-12-17
+
+The same home connection carried read-only mounts and HTTP over SSH. Local Python 3.14.10 and NumPy 2.4.1, remote Python 3.14.4 and NumPy 2.3.5 on one vCPU. Eight workers. Times include client decoding. Static live runs have three compacted observations and 25 hot ones. Checked results on every trial. No server caches were flushed.
+
+| Median ms | tmpfs | Loopback HTTP | SSHFS | WebDAV | Reused NFSv4.2 | Remote HTTP |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Poll 200 runs | 168 | 164 | 4,648 | 6,340 | 231 | 293 |
+| Poll 90 repeated and 10 new IDs | 87 | 83 | 2,522 | 3,283 | 904 | 154 |
+| Fetch 24 live columns | 21 | 28 | 933 | 1,024 | 33 | 67 |
+| Read eight configs with `info` | 3.1 | 5.2 | 212 | 180 | 4.9 | 49 |
+| Poll one metric out of 12,000 | 153 | 145 | 574 | 380 | 150 | 931 |
+| Fetch 20,000 finalized rows | 0.30 | 4.4 | 214 | 123 | 0.53 | 80 |
+
+Seven trials after one warmup, five for changing selections after priming 100 runs. Three trials per case on each FUSE mount. On a fresh client mount the first 200-run NFS poll took 10.28 s (1,201 lookups and 400 reads). The first remote HTTP poll took 334 ms. Both are single observations.
+
+**Batch known IDs.** One 200-run poll sent 2,582 HTTP bytes including request headers and received a 622-byte zstd body. Forcing 32-run chunks took 634 ms over seven requests. With `auto`, planning added another seven requests for 996 ms total. Medians of three trials. Keep the default 256 runs per request. With one worker the same 200-run poll took 272 ms remotely and 26 ms on tmpfs over five trials.
+
+**Wide live logs still cost CPU.** Reading one metric on the remote host directly took 912 ms, close to 931 ms over HTTP with a 76-byte response body. Explicit `auto` took 156 ms but returned only the three compacted rows. Keep live reads enabled by default. Investigate the cost of processing the wide hot log separately.
+
+**A slow download leaves room for polls.** Paused a 16 MiB float32 transfer after the first KiB on loopback. A second ZIP stayed queued while eight polls finished. Repeated twice each for completion and disconnect with identity, gzip and zstd. All 96 polls took under 1.5 ms each. Median time to first payload was 17, 501 and 42 ms respectively. Peak server RSS was 92, 103 and 108 MiB. The limit bounds concurrent bundles. Memory still scales with the size of one bundle.
 
 ### Part 4 local batch results, 2026-12-17
 
@@ -185,8 +204,6 @@ On independent fresh NFS mounts, polling the 200 flat IDs took 8.15 and 8.50 s w
 
 For consistently cached data, try `workers=1`. Eight serial passes took a median 27 ms on tmpfs and 69 ms on reused NFS. The first serial NFS pass still took 7.67 s, with 375 attribute checks. Keep eight workers by default.
 
-When the HTTP adapter is ready, repeat both fixed and changing selections against a server next to the data. Keep the local baseline and HTTP trial on the same connection and record cache state and peak memory.
-
 ### Reader baseline and benchmarks
 
 On 2026-12-16, the polling benchmark read identical synthetic runs on local tmpfs and three read-only mounts of one VPS directory. Each run had three compacted float32 observations for the requested metric and 25 dense hot rows. Every read opened a fresh `Reader` for a known path. The harness checks step 27, the exact value and, when requested, 28 observations. Excluding hot rows returns step 2.
@@ -224,8 +241,6 @@ Four pairs for wide reads, six for the finalized column, four for the sweep on S
 
 - Per live run, successful opens fell from five to four, explicit stats from four to three and descriptor stats from four to three. Wide reads still processed 5,555,966 bytes and peaked around 91 MiB of Python process RSS with either method. The hot log dominates this case.
 - On the finalized column, successful opens fell from five to three. One four-byte index and one four-byte value suffice. On Python 3.11, seeking inside stored ZIP members used to read the entire prefix. For the archived version of the same run, bytes read by Python including archive metadata fell from 320,485 to 409. Python 3.14 already had efficient seeks (501 → 409 bytes).
-
-Next, compare a batch served beside the data with direct mounted reads. Vary the worker count for each environment and distinguish fresh mounts from repeated polling.
 
 ## Existing FBI regression coverage to carry over
 

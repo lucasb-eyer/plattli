@@ -3,6 +3,7 @@
 import gzip
 import json
 import zipfile
+import zlib
 from functools import wraps
 from http.client import HTTPException
 from urllib.error import HTTPError
@@ -17,6 +18,10 @@ from ._http import zstd
 from ._numeric import DTYPE_TO_NUMPY
 from .metrics import _Results, _varying
 from .reader import _convert_values, _values_array
+
+_REQUEST_ERRORS = (OSError, HTTPException, ValueError, KeyError, TypeError, EOFError, zlib.error)
+if zstd:
+    _REQUEST_ERRORS += (zstd.ZstdError,)
 
 
 def _sample(item, name, dtype, count):
@@ -104,9 +109,10 @@ class _Remote:
                     error = json.loads(data)["error"]
                     raise RunError(error["code"], error["message"])
                 return (data if binary else json.loads(data)), response.headers
-        except (OSError, HTTPException, ValueError, KeyError, EOFError) as exc:
+        except _REQUEST_ERRORS as exc:
             raise RunError("request_failed", f"{self.url}{path}: {exc}") from exc
 
+    @_check_response
     def runs(self, prefix, include_hidden):
         params = {"include_hidden": int(include_hidden)}
         if prefix is not None:

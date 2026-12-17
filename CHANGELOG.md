@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.26.0
+
+- Added `plattli-serve --dataset /experiments` to serve runs over HTTP.
+  It listens on loopback by default. Open `/api/doc` for the endpoint reference.
+- Use `Metrics("http://127.0.0.1:8080/api")` with the same queries as a local
+  dataset. Remote reads preserve exact integers, JSON samples, live steps,
+  counts and partial results. Config comparisons and `hot_tail="auto"` apply
+  across the whole selection, even when split into several requests.
+- Embed `plattli.server.MetricsAPI` in another server with a custom URL prefix
+  and a choice of operations.
+
 ## 0.25.0
 
 - Added `plattli.metrics.Metrics` for querying runs across local or mounted

@@ -1,3 +1,4 @@
+import io
 import json
 import math
 from urllib.request import urlopen
@@ -51,6 +52,21 @@ def test_chunking_preserves_comparison_and_policy(metrics_server, tmp_path):
         assert samples.hot_tail == dict.fromkeys(ids, "exclude")
         assert [e["run"] for e in errors] == ids[:3] + ["missing"]
         assert db.tail(ids[:2], "loss", hot_tail="auto").hot_tail == {"2": "include", "0": "include"}
+        for query in (db.columns, db.values):
+            for selection, policy in ((ids, "exclude"), (ids[:2], "include")):
+                batch, issues = query(["missing", *selection, ""], ["unknown", "loss"],
+                                      hot_tail="auto", errors="collect")
+                assert batch.hot_tail == dict.fromkeys(selection, policy)
+                assert [e["run"] for e in issues if e.get("metric") != "loss"] == [
+                    "missing", *dict.fromkeys(selection), ""]
+                if query == db.columns:
+                    steps, values = batch["2"]["loss"]
+                    assert steps.tolist() == ([2] if policy == "include" else [])
+                    assert values.tolist() == ([7] if policy == "include" else [])
+                elif policy == "include":
+                    assert batch["2"]["loss"] == (2, 7)
+                else:
+                    assert batch["2"] == {}
         assert db.tail(ids, "loss")["1"]["loss"] == (2, 7, 1)
         assert list(db.info(iter(ids))) == ids[:3]
     with Metrics(url) as db, pytest.raises(RunError) as raised:
@@ -82,7 +98,19 @@ def test_incompatible_server_fails_loudly(monkeypatch):
     with Metrics("http://127.0.0.1/api") as db:
         monkeypatch.setattr(_Remote, "_request", lambda *a, **kw: ({"r": {"values": {"loss": {"step": 0, "value": 1}}}}, {}))
         with pytest.raises(RunError, match="Incompatible metrics response"):
+            db.runs()
+        with pytest.raises(RunError, match="Incompatible metrics response"):
             db.tail("r", "loss")
         monkeypatch.setattr(_Remote, "_request", lambda *a, **kw: (b"<!doctype html>", {}))
         with pytest.raises(RunError, match="Incompatible metrics response"):
             db.columns("r", "loss")
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "zstd"])
+def test_bad_compressed_response_is_a_request_failure(encoding, monkeypatch):
+    response = io.BytesIO(b"\x1f\x8b\x08\x00" + bytes(6) + b"\xff")
+    response.headers = {"Content-Encoding": encoding}
+    monkeypatch.setattr("plattli._remote.urlopen", lambda *args, **kw: response)
+    with Metrics("http://127.0.0.1/api") as db, pytest.raises(RunError) as raised:
+        db.runs()
+    assert raised.value.code == "request_failed"
