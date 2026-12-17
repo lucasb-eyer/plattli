@@ -1,0 +1,118 @@
+"""Strict lookup for a dataset of local Plättli runs."""
+
+import stat
+from pathlib import Path
+
+from .reader import Reader
+
+
+class _RunError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def _validate_id(run_id):
+    if (not isinstance(run_id, str) or "\\" in run_id or "\0" in run_id
+            or Path(run_id).drive or any(part in ("", ".", "..") for part in run_id.split("/"))):
+        raise _RunError("invalid_run_id", f"Invalid run ID: {run_id!r}")
+
+
+def _roots(paths):
+    if isinstance(paths, (str, Path)):
+        paths = [paths]
+    roots = tuple(Path(path).expanduser().resolve() for path in paths)
+    for root in roots:
+        if not stat.S_ISDIR(root.stat().st_mode):
+            raise NotADirectoryError(root)
+    return roots
+
+
+def _mode(path):
+    # Path.is_file() can hide permission and I/O failures. A dangling link or
+    # malformed marker must not send the caller to another copy of the run.
+    try:
+        return path.stat(follow_symlinks=False).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+
+
+def _marker(path):
+    mode = _mode(path)
+    if mode and not stat.S_ISREG(mode):
+        raise OSError(f"Expected a regular file at {path}")
+    return mode
+
+
+def _entries(root, run_id):
+    run = root
+    for part in run_id.split("/"):
+        run /= part
+        mode = _mode(run)
+        if stat.S_ISLNK(mode):
+            raise OSError(f"Symlink in run path: {run}")
+        if not stat.S_ISDIR(mode):
+            break
+    if run == root / run_id:
+        archives = [run.with_name(run.name + ".plattli")]
+        if stat.S_ISDIR(mode):
+            archives.extend((run / "metrics.plattli", run / (run.name + ".plattli")))
+        elif run.suffix == ".plattli" and mode:
+            archives.append(run)
+        found = [(root, path, "zip") for path in archives if _marker(path)]
+        if found:
+            return found
+        if stat.S_ISDIR(mode):
+            if _marker(run / "plattli.json"):
+                return [(root, run, "dir")]
+            nested = run / "plattli"
+            if stat.S_ISLNK(_mode(nested)):
+                raise OSError(f"Symlink in run path: {nested}")
+            if _marker(nested / "plattli.json"):
+                return [(root, nested, "dir")]
+    # A vanished dataset root cannot confirm absence.
+    if not stat.S_ISDIR(root.stat().st_mode):
+        raise NotADirectoryError(root)
+    return []
+
+
+class _Dataset:
+    def __init__(self, root=None, *, roots=None, hidden_roots=()):
+        if (root is None) == (roots is None):
+            raise ValueError("Specify either root or roots")
+        self.roots = _roots(roots if root is None else root)
+        self.hidden_roots = _roots(hidden_roots)
+        self._all_roots = self.roots + self.hidden_roots
+        if not self._all_roots or len(set(self._all_roots)) != len(self._all_roots):
+            raise ValueError("Dataset roots must be nonempty and distinct")
+
+    def _find(self, run_id):
+        # A move between two probes can look like a duplicate. Confirm it
+        # and distinguish damaged runs from two readable owners.
+        for _ in range(2):
+            matches = [entry for root in self._all_roots for entry in _entries(root, run_id)]
+            if not matches:
+                raise _RunError("run_not_found", f"No such run: {run_id!r}")
+            if len(matches) == 1:
+                return matches[0]
+        for _, path, kind in matches:
+            with Reader(path, kind=kind) as reader:
+                reader.manifest()
+        paths = ", ".join(str(path) for _, path, _ in matches)
+        raise _RunError("ambiguous_run", f"Multiple owners of {run_id!r}: {paths}")
+
+    def read(self, run_id, operation, *, exclude_hot=False):
+        _validate_id(run_id)
+        for attempt in (0, 1):
+            try:
+                root, path, kind = self._find(run_id)
+                with Reader(path, kind=kind, exclude_hot=exclude_hot) as reader:
+                    reader.manifest()
+                    return operation(reader)
+            except _RunError:
+                raise
+            except Exception as exc:
+                # Finalization can remove the live directory during a read.
+                if not attempt and isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                    continue
+                raise _RunError("run_read_failed", f"Failed to read {run_id!r}: {exc}") from exc
