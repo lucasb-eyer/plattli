@@ -34,6 +34,7 @@ Issues = "https://github.com/lucasb-eyer/plattli/issues"
 Changelog = "https://github.com/lucasb-eyer/plattli/blob/main/CHANGELOG.md"
 
 [project.scripts]
+plattli-serve = "plattli._cli:main"
 jsonl2plattli = "plattli.jsonl2plattli:main"
 
 [tool.setuptools_scm]

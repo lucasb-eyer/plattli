@@ -19,17 +19,41 @@ __all__ = ("MetricsAPI", "make_server")
 
 # Operation names are also used in API discovery and embedding allowlists.
 _ROUTES = {
-    "health": ("GET", "/health", "Liveness check. GET and HEAD return 204."),
-    "runs": ("GET", "/runs", "List run IDs. Filter by path prefix and set include_hidden=1 to include hidden runs."),
-    "run_info": ("POST", "/runs/info", "Send runs to read configs, metric names, approximate rows and manifest versions."),
-    "run_values": ("POST", "/runs/values", "Send runs and metrics. index defaults to -1. Set include_count=true for a latest sample and its observation count."),
-    "column_values": ("GET", "/plattli/columns/values", "Query run and column. The X-Plattli-Dtype header describes the returned bytes."),
-    "column_indices": ("GET", "/plattli/columns/indices", "Query run and column to read the uint32 logging steps."),
-    "archive": ("GET", "/plattli/files/{run}", "Download an existing archive. URL-encode the logical run ID once."),
-    "column_bundle": ("POST", "/plattli/columns/bundle", "Send runs and columns. Returns a ZIP with meta.json and numbered binary members. include_indices defaults to true."),
-    "what_varies": ("POST", "/runs/what_varies", "Send runs to compare top-level config fields across successful reads."),
-    "refresh": ("POST", "/refresh", "Refresh visible discovery. Optionally send prefixes to rescan selected subtrees."),
-    "drop_runs": ("POST", "/cache/drop-runs", "Recheck the selected runs. Fresh readers retain no cached metadata."),
+    "health": ("GET", "/health", "GET and HEAD return 204. This checks liveness without scanning any runs."),
+    "runs": ("GET", "/runs", """List IDs in `runs`. Filter by a complete path prefix with `?prefix=sweep%2F42`.
+Set `include_hidden=1` to include hidden runs. The response also contains `hidden_runs` and
+`hidden_available`. Discovery filters do not restrict direct reads."""),
+    "run_info": ("POST", "/runs/info", """Send `{"runs":["sweep/42"]}`. Each ID maps to `{"ok":true,"info":{...}}` or
+`{"ok":false,"error":{"code":"...","message":"..."}}`. Info contains `id`, `config`, metric names in
+`metrics`, approximate `rows`, `when_exported` and a manifest hash in `version`. The hash can stay
+unchanged across writes. For a smaller response set `field` to `config` or `metric_count`.
+The selected field replaces `info` in the response."""),
+    "what_varies": ("POST", "/runs/what_varies", """Send `{"runs":["a","b"]}`. The response contains `varying`, a map from each differing top-level
+config key to the runs that define it, and `errors` by run ID. A missing key differs from an explicit null."""),
+    "run_values": ("POST", "/runs/values", """Send `{"runs":["a"],"metrics":["loss"],"index":-1}`. Each ID maps to an error or
+`{"values":{"loss":{"step":9,"value":0.25}}}`. The index counts observations independently
+per metric. With the default index of -1, set `include_count` to true for an exact `count`
+alongside the last observation. Set `include_dtype` to true for its storage type.
+
+Values include JSON objects, arrays and null. Top-level large integers and nonfinite floats
+are strings tagged with `encoding` equal to `decimal_int` or `nonfinite_float`. Other strings
+are literal. A failed sample has an `error` code and `message` in place of step and value.
+Live rows are included by default."""),
+    "column_bundle": ("POST", "/plattli/columns/bundle", """Send `{"runs":["a"],"columns":["loss"],"hot_tail":"include"}`. Returns a ZIP.
+Read `meta.json` by run and column. A failed item has `ok=false` and an `error` object.
+A successful one has `ok=true`, a Plättli `spec` and `values` and `indices` descriptors.
+Follow each descriptor's `path`, `dtype` and `bytes`. A null descriptor means the sequence
+is in the spec. JSON columns contain one JSON array. Numeric payloads use storage bytes.
+Set `include_indices` to false to omit index members. The HTTP default policy is `auto`."""),
+    "column_values": ("GET", "/plattli/columns/values", """Query `?run=a&column=loss` for a complete column. The `X-Plattli-Dtype` header describes
+the binary storage type or a JSON array of observations for `jsonl`."""),
+    "column_indices": ("GET", "/plattli/columns/indices", """Query `?run=a&column=loss` to read the corresponding logging steps as uint32 bytes."""),
+    "archive": ("GET", "/plattli/files/{run}", """Download an existing archive. URL-encode the logical run ID once. A directory without
+an archive returns 404 with `archive_not_available`."""),
+    "refresh": ("POST", "/refresh", """Send `{}` to refresh the visible listing or `{"prefixes":["sweep"]}` to rescan selected
+subtrees. Returns the visible listing. Known IDs can be read without a refresh."""),
+    "drop_runs": ("POST", "/cache/drop-runs", """Send `{"runs":["a","b"]}` to recheck IDs. Returns `missing` and `dropped` lists.
+The standalone server retains no metadata cache so `dropped` is empty. No files are removed."""),
 }
 
 
@@ -147,11 +171,23 @@ class MetricsAPI:
 
     def documentation(self, endpoint=None):
         """Markdown for the enabled routes, optionally restricted to one relative path."""
+        if endpoint == "/plattli/files/_":
+            endpoint = "/plattli/files/{run}"
         pages = [f"## `{verb} {self.prefix}{path}`\n\n{_ROUTES[name][2]}\n"
                  for path, (name, verb) in self._routes.items() if endpoint is None or path == endpoint]
         if endpoint is not None and not pages:
             raise _RequestError("No such API document.", "api_route_not_found", 404)
-        return "# Plättli metrics API\n\n" + "\n".join(pages)
+        intro = ("# Plättli metrics API\n\n"
+                 "Use JSON objects for POST bodies. Send unique names and literal run IDs in JSON. "
+                 "Request failures return an HTTP error with `error.code` and `error.message`. "
+                 "Check individual results even on HTTP 200.\n\n")
+        if any(self._routes[path][0] in ("run_values", "column_bundle")
+               for path in self._routes if endpoint is None or path == endpoint):
+            intro += (f"Set `hot_tail` to `include`, `exclude` or `auto`. Auto excludes recent rows when the "
+                      f"combined manifest width exceeds {self.db._budget} metrics. For chunked requests, send "
+                      "the same total `hot_metric_count` in every chunk. Check `X-Plattli-Hot-Tail` for "
+                      "the resolved policy.\n\n")
+        return intro + "\n".join(pages)
 
     @contextmanager
     def dispatch(self, method, path, query="", body=b""):
@@ -171,7 +207,10 @@ class MetricsAPI:
                 else:
                     status = exc.status
                 response = _json({"error": {"code": exc.code, "message": str(exc)}}, status)
-            yield response
+            status, headers, payload = response
+            headers["Link"] = (f'<{self.prefix}>; rel="service-desc", '
+                               f'<{self.prefix}/doc>; rel="service-doc"')
+            yield status, headers, payload
 
     def _dispatch(self, method, path, query, raw, stack):
         if method == "GET" and path == "/.well-known/api-catalog":
@@ -317,3 +356,9 @@ class MetricsAPI:
         return {"runs": sorted(visible | all_runs, reverse=True),
                 "hidden_runs": sorted(all_runs - visible),
                 "hidden_available": bool(index.hidden_roots or index.hides)}
+
+
+if __name__ == "__main__":
+    from ._cli import main
+
+    main()

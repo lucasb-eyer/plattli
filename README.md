@@ -25,6 +25,8 @@ Requires Python 3.11+ (tested on 3.11-3.14).
 
 ## CLI
 
+### `jsonl2plattli`
+
 A tool to convert jsonl (a common adhoc format) to plattli is provided, see
 
 ```bash
@@ -33,6 +35,24 @@ jsonl2plattli --help
 
 By default it writes in-place as `<run_dir>/metrics.plattli`.
 With `--outdir`, it writes `<run_name>.plattli` into the output tree.
+
+### `plattli-serve`
+
+Serve one or more datasets on the machine holding the data.
+
+```bash
+plattli-serve --dataset /experiments --dataset /scratch --port 8080
+```
+
+Connect with `Metrics("http://127.0.0.1:8080/api")`. Open `/api` for capabilities
+and links, `/api/doc` for endpoint documentation or `/llms.txt` for the same
+reference in plain text. Use `plattli-serve --help` for all options.
+
+The server listens on loopback by default. For a remote notebook, run
+`ssh -N -L 8080:127.0.0.1:8080 user@host` on the notebook machine.
+Anyone with access can read configs and download archives, including hidden
+runs by ID. The server has no login. `--tls-cert` and `--tls-key` enable HTTPS.
+Browser access from another origin requires `--allow-origin`.
 
 ## API
 
@@ -221,8 +241,8 @@ mapping from metric names to dtypes. It never changes the dtype of the returned 
 
 ### `Metrics(root, ...)` for many-run reads
 
-Read multiple runs by name relative to `root`. Use `db.runs()` to list them
-or pass known names directly to skip discovery.
+Pass a directory or a server URL such as `http://127.0.0.1:8080/api`.
+Use `db.runs()` to list runs or pass known names directly to skip discovery.
 
 ```python
 from plattli.metrics import Metrics
@@ -272,6 +292,46 @@ with Reader("/experiments/123456") as r:
     zoomed_loss_steps, zoomed_loss_values = r.metric("loss", start=100, stop=200)
     x_steps, x_values = r.metric("walltime", vstart=10.0, vstop=20.0)
 ```
+
+#### Remote datasets
+
+Use the API root, including the prefix if it differs from `/api`.
+Pass dataset roots, filters, worker count and live-row budget to the server.
+The client batches up to 256 distinct runs per request by default.
+
+```python
+from plattli.metrics import Metrics
+
+with Metrics("http://127.0.0.1:8080/api", chunk_size=64, timeout=30) as db:
+    latest = db.tail(["sweep/42", "sweep/43"], "loss")
+```
+
+`timeout` is the socket timeout in seconds (default 60). A request failure
+raises `RunError`. The usual batch error handling applies to individual reads.
+Config comparisons and `hot_tail="auto"` apply to the full selection across
+chunks. The client accepts gzip and uses zstd when available (Python 3.14+
+or the optional `zstandard` package).
+
+#### Embedding the HTTP API
+
+Create one local dataset and one `MetricsAPI` per server. Omit `operations`
+to expose all routes. A subset also restricts discovery and documentation.
+
+```python
+from plattli.metrics import Metrics
+from plattli.server import MetricsAPI, make_server
+
+with Metrics("/experiments") as db:
+    api = MetricsAPI(db, prefix="/team/api", operations=["health", "runs", "run_values"])
+    with make_server(api, port=8080) as server:
+        server.serve_forever()
+```
+
+For another HTTP framework, use `with api.dispatch(method, path, query, body)
+as (status, headers, payload):` with the raw path, query string and body bytes.
+Send the bytes or read the open file inside the context. It keeps the bulk
+response slot until delivery ends. Use `api.describe()` and `api.documentation()`
+to compose discovery and Markdown with the host's own routes.
 
 #### Discovery and multiple roots
 
