@@ -1,19 +1,17 @@
 # Plättli metrics server and Python client
 
-Revised 2026-12-16 after Plättli `v0.23.1` and the addition of `Reader.tail()`. The multi-run and server APIs below are proposals. The regression table records the six existing FBI fixes through Flättlibrettli `d2d8e1b`.
+Revised 2026-12-17 after Part 4. Local multi-run queries are implemented for Plättli v0.25.0. HTTP, FBI delegation, aligned multi-run tables and multi-source routing remain proposals.
 
-**The first release should let a dashboard poll known runs without scanning the experiment repository.** A notebook gets the latest measurements and exact per-metric counts locally or over HTTP. Switching between `plattli-serve` and `fbi-serve` requires changing only the API URL.
+**A scheduler or notebook can now poll known runs without scanning the experiment repository.** `Reader` handles one run. `Metrics` handles one dataset, possibly spread over multiple filesystem roots. The [local API](README.md#metricsroot--for-many-run-reads) works on ordinary directories and network mounts.
 
-Keep `Reader` for a single run. Build `Metrics` for one dataset, which can contain several filesystem roots. Both servers embed the same Plättli routes in process. FBI owns plotting, shares, preferences, browser transport and the UI.
-
-The single-run Reader work is complete. Next, build local `Metrics` around direct reads of known IDs. Reuse the values endpoint for polling when adding HTTP. Defer new storage formats, framework integrations and persistent result caches until measurements or a concrete consumer justify them.
+Next, build the HTTP adapter and remote client together against the same contract. Both servers should embed the same Plättli routes in process. Switching between `plattli-serve` and `fbi-serve` should require changing only the API URL. FBI owns plotting, shares, preferences, browser transport and the UI.
 
 ## Delivery order
 
 | Step | Deliverable | Exit check |
 | --- | --- | --- |
 | 1 | Done. Added `Reader.tail()` independently of the server. | Verified counts, exact values and bounded numeric reads across compaction and archives. |
-| 2 | Build local `Metrics` with direct lookup, lazy listing and bounded workers. | A caller with known IDs performs no recursive scan. Compare with fresh readers. |
+| 2 | Done. Added local `Metrics` with direct lookup, lazy listing and bounded workers. | Tested with scans forbidden. Compared results and timing with fresh readers. |
 | 3 | Build `plattli-serve` and the remote client together. | Run the local contract tests over HTTP, including freshness, errors and resource limits. Smoke-test an installed wheel without FBI. |
 | 4 | Switch FBI to delegation. | Run the same client suite against both servers in CI. Verify browser refresh and the plotting fast path. This completes v1. |
 | 5 | Add exact ranged `table()` locally and over HTTP. | Match `Reader.table` and measure bytes for narrow windows. |
@@ -29,7 +27,7 @@ from plattli.metrics import Metrics
 with Reader("/experiments/sweep/42") as r:
     step, value, count = r.tail("train/loss")
 
-db = Metrics("/experiments")  # or Metrics("https://host/team/api")
+db = Metrics("/experiments")  # URL support comes in the next phase
 runs = ["sweep/42", "sweep/43"]  # supplied by a scheduler
 latest = db.tail(runs, ["train/loss", "eval/accuracy"])
 for run in runs:
@@ -41,11 +39,19 @@ varying = db.what_varies(runs)
 samples = db.values(runs, ["train/loss"], index=0)
 curves = db.columns(runs, ["train/loss", "eval/accuracy"])
 steps, loss = curves["sweep/42"]["train/loss"]
+db.close()
 ```
 
 - Keep the run dimension and input order even for one run. Empty selections never expand to all runs. Each metric keeps its own logging cadence. `values` returns (step, value) pairs, defaulting to `index=-1`. `columns` returns (uint32 steps, NumPy values) pairs using `Reader`'s standard and storage dtype rules.
 - `info` returns config, metric names, approximate maximum rows, export time and manifest hash. `what_varies` compares saved top-level config fields across the entire selection, distinguishing absent keys from explicit nulls.
-- Raise a batch exception by default with partial results and errors attached. With `errors="collect"`, return `(results, errors)`. Identify the source, run, metric when applicable, and error code. A logged null is a successful sample.
+- Raise `BatchError` with `.results` and `.errors` by default. With `errors="collect"`, return `(results, errors)`. Identify the source, run, metric when applicable, and error code. A logged null is a successful sample.
+
+### Local implementation and HTTP parity
+
+- `plattli.metrics.Metrics` owns one private dataset and its worker pool. A string selects one ID or metric. Iterables preserve first-seen order. The HTTP client should normalize selections before sending unique names to each route.
+- `info` uses FBI's keys (`id`, `config`, `metrics`, `rows`, `when_exported`, `version`). Metric names and the version describe the manifest. `what_varies` compares configs directly and returns a map from each varying key to the runs with a value. Compare successful runs together even across chunks.
+- Batch errors are ordered records containing `source`, `run`, optional `metric`, `code` and `message`. Invalid IDs, including the empty string, report `invalid_run_id` per run. Invalid dtype arguments fail before any reads, even for an empty selection. Failed runs have no result. A successful run with failed metrics keeps its healthy siblings. Listing errors raise `RunError` with `.code`.
+- Tests in `tests/test_metrics*.py` cover the public contract and local resolution, scanning and worker invariants. Parameterize the public cases over local and HTTP implementations in the next phase. Keep filesystem probes and worker instrumentation local to the data host.
 
 ### Latest step, value and count from one read
 
@@ -74,18 +80,18 @@ runs = db.runs(prefix="sweep/42", include_hidden=True)
 
 **Explicit reads.** Resolve each exact ID across all configured roots, even with a warm index. Probe only its candidate paths. This deliberately changes FBI's shortcut for visible hits. Test construction and direct reads with recursive scans forbidden, then repeat with a warm index.
 
-- Apply the same named-archive and directory rules every time. An archive wins over its old live directory. Preserve one retry across finalization.
+- Apply the same named-archive and directory rules every time. An archive wins over its old live directory. Retry once across finalization even if a column disappears before the old manifest.
 - Multiple owners are ambiguous. Report `run_read_failed` for an unreadable candidate even alongside a valid copy. Only confirmed absence everywhere means `run_not_found`. Keep permissive format probes such as `is_run` separate.
 - When a move is detected, remove the obsolete visible entry. Never insert a hidden path into the visible map. Recheck a suspected duplicate against current locations before reporting it.
 
-**Discovery.** Separate `PlattliIndex` from FBI preferences. Build the visible index on the first listing or explicit refresh. Scan hidden roots only for hidden-inclusive listings. Match the CLI's roots, depth default (2) and exclusions locally. The remote server owns its root configuration. Depth, exclusions and hides govern discovery. Explicit IDs remain readable. FBI supplies hidden prefixes before the first scan and on preference changes. Preserve nested rules, pruning and targeted rescans on unhide.
+**Discovery.** The local index stores only visible IDs. It is built on the first listing or explicit refresh. Scan hidden roots only for hidden-inclusive listings. Match the CLI's roots, depth default (2) and exclusions locally. Raw manifests, nested `plattli/` directories and named archives are discoverable. The remote server will own its root configuration. Depth, exclusions and hides govern discovery. Explicit IDs remain readable. FBI supplies hidden prefixes before the first scan and on preference changes. Preserve nested rules, pruning and targeted rescans on unhide.
 
-`runs()` returns sorted IDs. Filter both visible and hidden results on path segment boundaries. FBI's current HTTP `prefix` only restricts hidden discovery. `db.refresh(prefixes=...)` rescans selected subtrees. Report incomplete scans and never present a partial index as a complete listing.
+`runs()` returns sorted IDs. Filter both visible and hidden results on path segment boundaries. FBI's current HTTP `prefix` only restricts hidden discovery. `db.refresh(prefixes=...)` rescans selected subtrees. Targeted scans must stop at ancestor runs just like full scans. Report incomplete scans and never present a partial index as a complete listing.
 
 ## Hot rows and freshness
 
 - Python sample, tail, column and future table reads default to `hot_tail="include"`. Send it explicitly over HTTP. `Reader.tail` respects the reader's `exclude_hot` setting. Counts always describe the returned view. FBI can keep its viewer default of `auto`. An excluded hot-only metric has an empty column and no latest sample.
-- For explicit `auto`, sum the available metric counts once across distinct selected runs on each source **before chunking**. Pass the same `hot_metric_count` on every chunk to the existing budget policy. Skip that planning work for explicit include or exclude. Test one large request and multiple small chunks on both sides of the budget.
+- For explicit `auto`, sum the manifest metric counts once across distinct selected runs on each source **before chunking**. Pass the same `hot_metric_count` on every chunk to the existing budget policy. Skip that planning work for explicit include or exclude. Local single-run auto resolves against the already opened manifest. Multiple runs use a separate bounded planning pass. The default budget is 4096 metrics, inclusive. Test one large request and multiple small chunks on both sides of the budget.
 - Use `X-Plattli-Hot-Tail` for the resolved policy on sample and bundle responses. Expose it as `results.hot_tail[run]` on the Python result mapping. `exclude` means recent rows may be missing. Determining whether any were actually omitted would require reading the skipped logs.
 
 **Freshness guarantee.** Once a completed write is visible to a newly opened reader, the next Python call with the same tail policy should see it. This covers `info`, `what_varies`, `values`, `tail` and `columns` through every backend. Each run is read independently. No atomic snapshot across writers is promised.
@@ -94,7 +100,7 @@ Open one reader per run task and share it across that run's metrics. Keep the li
 
 ### Required lifecycle tests
 
-Prime the relevant operations, change the data, then repeat identical calls immediately. On FBI `d2d8e1b`, resuming at step 4 reproduced the failure. The sample returned step 4 while the bundle still ended at 9 and `info` returned the old config. Use barriers for overlapping requests and avoid sleeps or manual cache drops to make fresh reads pass.
+All seven cases pass locally in `tests/test_metrics_lifecycle.py`. For each adapter, prime the relevant operations, change the data, then repeat identical calls immediately. On FBI `d2d8e1b`, resuming at step 4 reproduced the failure. The sample returned step 4 while the bundle still ended at 9 and `info` returned the old config. Use barriers for overlapping requests and avoid sleeps or manual cache drops to make fresh reads pass.
 
 | Change | Required observation |
 | --- | --- |
@@ -132,11 +138,56 @@ FBI delegates in process, rejects unknown API paths before static fallback and c
 
 ## Resource limits and measurement
 
-Start with one shared pool of `W` workers and **one ZIP response at a time per server** for column bundles and FBI series. This is a conservative starting limit to benchmark. Acquire the slot before submitting bulk work and release after delivery or disconnect. Bound outstanding bulk tasks to `max(1, W - 1)` and consume results incrementally in request order. With at least two workers, leave one available for short reads. Avoid retaining completed arrays in a list of futures. Close the pool on shutdown.
+Local datasets share one pool across callers with at most `W` outstanding tasks. Polls and metadata reads refill the pool as each task finishes and return results in request order. Scans and column batches run one batch at a time, consuming results in order with at most `max(1, W - 1)` slots. Single-item calls and `workers=1` run inline under the same limit.
+
+For HTTP, retain this pool and add **one ZIP response at a time per server** for column bundles and FBI series. This is a conservative starting limit to benchmark. Acquire the slot before submitting bulk work and release after delivery or disconnect. Bound outstanding bulk tasks to `max(1, W - 1)` and consume results incrementally in request order. With at least two workers, leave one available for short reads. Avoid retaining completed arrays in a list of futures. Close the pool on shutdown.
 
 Test with a blocked large download and a second queued bundle. A small tail query must finish before the first download is released. Also block bulk computation and check that the tail can run. Verify cleanup on cancellation. One response can still be large. Measure peak resident memory through assembly, compression and slow delivery before deciding whether to spool ZIPs to disk.
 
-### Baseline and benchmarks
+### Part 4 local batch results, 2026-12-17
+
+Python 3.14.10, NumPy 2.4.1, read-only mounts and 28 observations per run. The driver checked run order, steps, values and counts where applicable. Times exclude process startup and mounting. Compare implementations within each experiment. The network changed between experiments.
+
+| Eight live runs, serial `72756a3` → eight workers | tmpfs | SSHFS | WebDAV | NFSv4.2, reused |
+| --- | ---: | ---: | ---: | ---: |
+| `tail` | 1.37 → 4.03 ms | 4.02 → 0.86 s | 1.09 → 0.29 s | 2.06 → 4.55 ms |
+| `values` | 1.09 → 3.11 ms | 4.06 → 0.83 s | 1.04 → 0.29 s | 1.25 → 3.29 ms |
+| `columns` | 1.37 → 4.34 ms | 4.84 → 1.37 s | 1.39 → 0.49 s | 1.53 → 5.21 ms |
+
+Medians of three alternating pairs after warmup, before review fixes. When data was cached, scheduling cost more than the saved I/O. With `workers=1`, five additional pairs gave 1.36 → 1.39 ms on tmpfs and 1.84 → 1.90 ms on reused NFS for `tail`. The wide 12,000-metric run peaked at about 44 MiB of Python process RSS with auto and 95 MiB with include. Auto returned three compacted observations, include returned all 28.
+
+### NFS follow-up on a stable connection
+
+**Refill short polls as reads finish.** Waiting for the first submitted read left workers idle when only some IDs required network I/O. On NFSv4.2, each poll below selected 180 previously read runs with a manifest in `run/` (flat) and 20 new runs with the same data under `run/plattli/` (nested). Each trial issued 40 NFS reads. The result order stayed the same.
+
+| Placement of the 20 new IDs | Wait for oldest | Refill on completion |
+| --- | ---: | ---: |
+| Every tenth ID | 6.55 s | 1.15 s |
+| Randomized within each pair | 4.83 s | 1.29 s |
+
+Medians of five alternating pairs per ordering, eight workers. The fraction of worker time spent inside run reads, including I/O, rose from 27% to 86% on average for randomized selections. A regression test pauses the first of four runs with two workers and checks that the last can finish before the first resumes.
+
+**Keep strict resolution.** We measured the client's NFS operations in `/proc/self/mountstats` with sample reads disabled. On a fresh mount, both FBI and Plättli needed five `LOOKUP` calls per flat run and seven per nested run, plus one shared parent lookup. Each resolver got 100 separate IDs per layout. Ten repeated passes over all 200 IDs per layout issued zero `LOOKUP` calls. After several idle minutes, both resolvers revalidated 100 flat runs with 100 `GETATTR` calls each and no `LOOKUP` calls. Counting local path probes overstates the network cost of checking archive precedence and symlinks.
+
+| Repeat `tail` on 200 IDs, eight workers | Direct FBI lookup + `Reader.tail` | `Metrics`, wait for oldest | `Metrics`, refill on completion |
+| --- | ---: | ---: | ---: |
+| tmpfs | 128 ms | 140 ms | 149 ms |
+| SSHFS | 7.46 s | 6.37 s | 7.65 s |
+| WebDAV | 6.30 s | 6.32 s | 6.34 s |
+| NFSv4.2, flat | 140 ms | 161 ms | 163 ms |
+| NFSv4.2, nested | 165 ms | 219 ms | 196 ms |
+
+Medians of 21 rounds on tmpfs and reused NFS, five on each FUSE mount, with trial order shuffled. FBI's reference uses an ordinary thread pool without HTTP or discovery. Both `Metrics` variants check ownership, limit outstanding work and report partial errors. The gain comes from mixing fast and slow reads. Uniform cached reads still pay for scheduling.
+
+SSHFS was noisy. In a separate eight-pair comparison alternating the two schedulers, medians were 5.42 → 5.61 s and means were 5.81 → 5.84 s. There was no consistent improvement on SSHFS.
+
+On independent fresh NFS mounts, polling the 200 flat IDs took 8.15 and 8.50 s with the old scheduler, 8.93 and 7.72 s with the new one. Trial order reversed for the second pair. Each pass issued 1,201 lookups and 400 reads. Server caches were left intact.
+
+For consistently cached data, try `workers=1`. Eight serial passes took a median 27 ms on tmpfs and 69 ms on reused NFS. The first serial NFS pass still took 7.67 s, with 375 attribute checks. Keep eight workers by default.
+
+When the HTTP adapter is ready, repeat both fixed and changing selections against a server next to the data. Keep the local baseline and HTTP trial on the same connection and record cache state and peak memory.
+
+### Reader baseline and benchmarks
 
 On 2026-12-16, the polling benchmark read identical synthetic runs on local tmpfs and three read-only mounts of one VPS directory. Each run had three compacted float32 observations for the requested metric and 25 dense hot rows. Every read opened a fresh `Reader` for a known path. The harness checks step 27, the exact value and, when requested, 28 observations. Excluding hot rows returns step 2.
 

@@ -71,7 +71,7 @@ d.end_step()
 d.finish()
 ```
 
-Note: this library is meant to be called from a single thread.
+Call each writer from a single thread.
 `DirectWriter` uses threads internally to be non-blocking, and `CompactingWriter` compacts in the background.
 Calling `end_step` from a different thread would lead to silently inconsistent data.
 
@@ -191,7 +191,7 @@ with Reader("/experiments/123456") as r:
 - Some useful metadata: `config()` returns the attached config dict; `when_exported()` is a timestamp, and `rows(name)` is the exact row count (not last step!) in the given metric.
 - `approx_max_rows(nprobes=12)` cheaply estimates the row count of the most-frequent metric. It may underestimate and excludes hot rows.
 
-### Aligned reads: table()
+### `Reader.table()` for aligned reads
 
 `table(names, on="step", **selectors)` reads several metrics step-aligned, keeping only
 steps present in every requested metric (inner join on steps). It returns
@@ -219,10 +219,46 @@ with Reader("/experiments/123456") as r:
 mapping from metric names to dtypes. It never changes the dtype of the returned steps.
 `names` can be any nonempty iterable, including a generator.
 
+### `Metrics(root, ...)` for many-run reads
+
+Read multiple runs by name relative to `root`. Use `db.runs()` to list them
+or pass known names directly to skip discovery.
+
+```python
+from plattli.metrics import Metrics
+
+runs = ["sweep/42", "sweep/43"]
+with Metrics("/experiments") as db:
+    latest = db.tail(runs, ["loss"])
+    for run in runs:
+        step, loss, count = latest[run]["loss"]
+        print(run, step, loss, count)
+
+    first = db.values(runs, ["loss"], index=0)
+    curves = db.columns(runs, ["loss", "accuracy"])
+    steps, loss = curves["sweep/42"]["loss"]
+    print(db.what_varies(runs))
+```
+
+- Pass a name or an iterable of names for `runs` and `metrics`.
+  Look up `result[run][metric]` even for a single run or metric.
+- `values(runs, metrics, index=-1)` returns `(step, value)` at a row position in each metric.
+- `tail(runs, metrics)` returns the latest `(step, value, count)` per metric.
+- `columns(runs, metrics)` returns each metric's own `(steps, values)` arrays.
+  All three accept the same `dtype` as `Reader.metric()`.
+- `info(runs)[run]` gives the run's `id`, `config`, metric names (`metrics`),
+  approximate maximum `rows`, `when_exported` and manifest hash (`version`).
+- `what_varies(runs)` maps differing top-level config keys to their values by
+  run. Missing fields are omitted and explicit nulls appear as `None`.
+
+Failed batch reads raise `plattli.metrics.BatchError` with `.results` and `.errors`.
+Use `results, errors = db.tail(runs, ["loss"], errors="collect")` to get
+partial results directly.
+
 ### Advanced API topics
 
 #### Range selectors
-Range selectors can be passed to any metric read:
+Use range selectors with `Reader.metric()`, `metric_indices()`, `metric_values()` and `table()`.
 - `start`/`stop` read this range of **step values**. `stop` is inclusive, like label slicing with pandas `.loc`.
 - `vstart`/`vstop` read this range of **metric values**. `vstop` is inclusive. Mostly useful for monotonic metrics.
 - `istart`/`istop` read this range of **physical row positions**. `istop` is exclusive and negative positions count from the end, like Python slices (`istart=-100` reads the last 100 rows).
@@ -236,6 +272,36 @@ with Reader("/experiments/123456") as r:
     zoomed_loss_steps, zoomed_loss_values = r.metric("loss", start=100, stop=200)
     x_steps, x_values = r.metric("walltime", vstart=10.0, vstop=20.0)
 ```
+
+#### Discovery and multiple roots
+
+```python
+from plattli.metrics import Metrics
+
+with Metrics(roots=["/experiments", "/scratch"], hidden_roots=["/archive"],
+             max_depth=3, exclude=["tmp-*"]) as db:
+    runs = db.runs(prefix="sweep", include_hidden=True)
+    db.refresh(prefixes=["sweep"])  # Rediscover new or removed IDs here
+```
+
+`runs()` builds the visible index lazily and returns sorted IDs. Prefixes
+match complete path segments. Discovery defaults to two levels, with
+`max_depth=None` for unlimited depth. Hidden roots and `hide_prefixes` are
+searched on demand with `include_hidden=True`. A failed scan raises
+`plattli.metrics.RunError`. Use `refresh()` to rebuild the visible listing.
+
+Direct reads check all configured roots every time. Discovery filters do
+not restrict access by ID. Archive files take precedence over live
+directories. Multiple owners give `ambiguous_run`, unreadable runs give
+`run_read_failed`, and confirmed misses give `run_not_found`.
+
+#### Batch results and errors
+
+`Metrics` keeps the first occurrence of each name in input order. Empty
+selections never mean "all". Failed runs are omitted from the results.
+If one metric fails, successful metrics from that run are still available.
+A logged `None` is a successful value. Each entry in `errors` is a dict with
+`source`, `run`, `code`, `message` and, when applicable, `metric`.
 
 ### Helpers
 - `plattli.is_run(path)` -> whether the `path` is a plattli run (a correct folder structure, or a `metrics.plattli` zipfile).
@@ -353,6 +419,19 @@ encodes numeric arrays in the same format; `plattli.DTYPE_TO_NUMPY` and
   open numeric columns, distributed across their index cadences. The result becomes
   exact for stable columnar data when the budget covers every candidate, but may
   otherwise underestimate; hot rows and open JSONL columns are excluded.
+
+#### Live rows and workers with `Metrics`
+
+- Each call opens fresh readers. Use `db.refresh()` only to update the listing.
+  Runs are read independently, so they can reflect different points in time.
+- `values()`, `tail()` and `columns()` include live rows by default.
+  Pass `hot_tail="exclude"` for compacted rows only. Counts cover the returned data.
+- With `hot_tail="auto"`, the whole batch excludes live rows if the total number
+  of metrics in the selected runs' manifests exceeds `hot_tail_metric_budget`
+  (default 4096). This can take an extra metadata pass. Check
+  `results.hot_tail[run]` for the policy used.
+- Calls share a pool of eight workers by default. Try `workers=1` for small,
+  cached reads on fast disks. Use a `with` block or call `close()` when done.
 
 ## Data format
 

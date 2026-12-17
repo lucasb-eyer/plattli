@@ -173,7 +173,8 @@ class TestRangeWriters(unittest.TestCase):
                                 writer.write(loss=float(step))
                                 writer.end_step()
                             writer.write(flush=True)
-                            writer._compact_future.result()
+                            # flush may already have collected the completed future.
+                            writer._wait_for_compaction()
                         return read_values(*args)
 
                     # Count 200 values before rewind; read the retained range before

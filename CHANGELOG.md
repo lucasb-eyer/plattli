@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.25.0
+
+- Added `plattli.metrics.Metrics` for querying runs across local or mounted
+  directories. Read known IDs directly, discover runs lazily, compare
+  configs and fetch samples, counts or independent NumPy columns.
+- Batches share a bounded worker pool and include live rows by default.
+  `BatchError` preserves partial results. Pass `errors="collect"` to receive
+  successes and errors together.
+- Fixed a failed hot log read leaving a partial snapshot in `Reader` that
+  could silently hide recent samples on subsequent reads.
+
 ## 0.24.0
 
 - Added `Reader.tail(name, *, dtype="standard")` for monitoring training
