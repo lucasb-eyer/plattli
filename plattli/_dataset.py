@@ -77,7 +77,10 @@ def _entries(root, run_id):
 
 
 class _Dataset:
-    def __init__(self, root=None, *, roots=None, hidden_roots=()):
+    def __init__(self, root=None, *, roots=None, hidden_roots=(), max_depth=2, exclude=(),
+                 hide_prefixes=(), workers=8):
+        from ._discovery import _Index
+
         if (root is None) == (roots is None):
             raise ValueError("Specify either root or roots")
         self.roots = _roots(roots if root is None else root)
@@ -86,11 +89,26 @@ class _Dataset:
         if not self._all_roots or len(set(self._all_roots)) != len(self._all_roots):
             raise ValueError("Dataset roots must be nonempty and distinct")
 
-    def _find(self, run_id):
+        self._index = _Index(self.roots, self.hidden_roots, max_depth, exclude, hide_prefixes, workers, self._owner)
+
+    def runs(self, prefix=None, include_hidden=False):
+        return self._index.runs(prefix, include_hidden)
+
+    def refresh(self, prefixes=None):
+        self._index.refresh(prefixes)
+
+    def set_hide_prefixes(self, prefixes):
+        self._index.set_hide_prefixes(prefixes)
+
+    def _owner(self, run_id, include_hidden):
+        roots = self._all_roots if include_hidden else self.roots
+        return self._read(run_id, Reader.manifest, True, roots)[0]
+
+    def _find(self, run_id, roots):
         # A move between two probes can look like a duplicate. Confirm it
         # and distinguish damaged runs from two readable owners.
         for _ in range(2):
-            matches = [entry for root in self._all_roots for entry in _entries(root, run_id)]
+            matches = [entry for root in roots for entry in _entries(root, run_id)]
             if not matches:
                 raise _RunError("run_not_found", f"No such run: {run_id!r}")
             if len(matches) == 1:
@@ -102,14 +120,23 @@ class _Dataset:
         raise _RunError("ambiguous_run", f"Multiple owners of {run_id!r}: {paths}")
 
     def read(self, run_id, operation, *, exclude_hot=False):
+        return self._read(run_id, operation, exclude_hot, self._all_roots)[1]
+
+    def _read(self, run_id, operation, exclude_hot, roots):
         _validate_id(run_id)
+        snapshot = self._index.snapshot()
         for attempt in (0, 1):
             try:
-                root, path, kind = self._find(run_id)
+                root, path, kind = self._find(run_id, roots)
                 with Reader(path, kind=kind, exclude_hot=exclude_hot) as reader:
                     reader.manifest()
-                    return operation(reader)
-            except _RunError:
+                    result = operation(reader)
+                if root in self.hidden_roots:
+                    self._index.discard(run_id, snapshot)
+                return root, result
+            except _RunError as exc:
+                if exc.code == "run_not_found":
+                    self._index.discard(run_id, snapshot)
                 raise
             except Exception as exc:
                 # Finalization can remove the live directory during a read.
