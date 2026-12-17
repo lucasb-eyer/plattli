@@ -6,10 +6,18 @@ import pytest
 from plattli.metrics import Metrics
 
 
-@pytest.fixture
-def metrics_factory():
+@pytest.fixture(params=["local", "http"])
+def metrics_factory(request):
     """Open a client for a test dataset with the given server-side settings."""
-    return Metrics
+    if request.param == "local":
+        return Metrics
+
+    @contextmanager
+    def remote(*args, **kwargs):
+        with serve_metrics(*args, **kwargs) as url, Metrics(url) as client:
+            yield client
+
+    return remote
 
 
 @contextmanager

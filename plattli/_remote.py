@@ -9,6 +9,7 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 
+from ._bundle import decode_bundle
 from ._dataset import RunError, _validate_id
 from ._numeric import DTYPE_TO_NUMPY
 from .metrics import _Results, _varying
@@ -31,6 +32,30 @@ def _sample(item, name, dtype, count):
     return (*sample, item["count"]) if count else sample
 
 
+def _samples(data, chunk, metrics, dtype, index):
+    results, errors = {}, []
+    for run in chunk:
+        row = data[run]
+        if "error" in row:
+            errors.append({"run": run, **row["error"]})
+            continue
+        values = results[run] = {}
+        for name in metrics:
+            item = row["values"][name]
+            if "error" in item:
+                code = item["error"]
+                message = item.get("message", code)
+            else:
+                try:
+                    values[name] = _sample(item, name, dtype, index is None)
+                    continue
+                except (TypeError, ValueError, OverflowError) as exc:
+                    code, message = "column_read_failed", str(exc)
+            errors.append({"run": run, "metric": name,
+                           "code": code, "message": message})
+    return results, errors
+
+
 class _Remote:
     def __init__(self, url, chunk_size, timeout):
         parsed = urlsplit(url)
@@ -44,7 +69,7 @@ class _Remote:
         self.chunk_size = chunk_size
         self.timeout = timeout
 
-    def _request(self, path, body=None):
+    def _request(self, path, body=None, *, binary=False):
         data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
         request = Request(self.url + path, data, {"Content-Type": "application/json", "Accept-Encoding": "gzip"})
         try:
@@ -59,7 +84,7 @@ class _Remote:
                 if response.status >= 400:
                     error = json.loads(data)["error"]
                     raise RunError(error["code"], error["message"])
-                return json.loads(data), response.headers
+                return (data if binary else json.loads(data)), response.headers
         except (OSError, HTTPException, ValueError, KeyError, EOFError) as exc:
             raise RunError("request_failed", f"{self.url}{path}: {exc}") from exc
 
@@ -103,7 +128,7 @@ class _Remote:
         errors = [{"source": self.url, "run": r, **data["errors"][r]} for r in runs if r in data["errors"]]
         return data["varying"], errors
 
-    def samples(self, runs, metrics, dtype, hot_tail, index):
+    def read(self, runs, metrics, dtype, hot_tail, index, columns):
         results, errors = _Results(), []
         options = {"hot_tail": hot_tail}
         if hot_tail == "auto" and len(runs) > self.chunk_size:
@@ -114,29 +139,18 @@ class _Remote:
             selected = runs
         for i in range(0, len(selected), self.chunk_size):
             chunk = selected[i:i + self.chunk_size]
-            body = {"runs": chunk, "metrics": metrics, **options, "include_dtype": True,
-                    "index": -1 if index is None else index, "include_count": index is None}
-            data, headers = self._request("/runs/values", body)
-            for run in chunk:
-                row = data[run]
-                if "error" in row:
-                    errors.append({"source": self.url, "run": run, **row["error"]})
-                    continue
-                results.hot_tail[run] = headers["X-Plattli-Hot-Tail"]
-                values = results[run] = {}
-                for name in metrics:
-                    item = row["values"][name]
-                    if "error" in item:
-                        code = item["error"]
-                        message = item.get("message", code)
-                    else:
-                        try:
-                            values[name] = _sample(item, name, dtype, index is None)
-                            continue
-                        except (TypeError, ValueError, OverflowError) as exc:
-                            code, message = "column_read_failed", str(exc)
-                    errors.append({"source": self.url, "run": run, "metric": name,
-                                   "code": code, "message": message})
+            body = {"runs": chunk, **options}
+            if columns:
+                data, headers = self._request("/plattli/columns/bundle", dict(body, columns=metrics), binary=True)
+                rows, failures = decode_bundle(data, chunk, metrics, dtype)
+            else:
+                body.update(metrics=metrics, include_dtype=True, include_count=index is None,
+                            index=-1 if index is None else index)
+                data, headers = self._request("/runs/values", body)
+                rows, failures = _samples(data, chunk, metrics, dtype, index)
+            results.update(rows)
+            results.hot_tail.update(dict.fromkeys(rows, headers["X-Plattli-Hot-Tail"]))
+            errors.extend({"source": self.url, **error} for error in failures)
         if options.get("hot_metric_count") is not None and errors:
             positions = {run: i for i, run in enumerate(runs)}
             errors.sort(key=lambda e: positions[e["run"]])

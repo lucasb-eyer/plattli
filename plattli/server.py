@@ -7,6 +7,7 @@ from urllib.parse import parse_qs
 
 import numpy as np
 
+from ._bundle import build_bundle
 from ._http import make_server
 from ._numeric import DTYPE_TO_NUMPY
 from .metrics import RunError, _config, _info, _varying
@@ -20,6 +21,7 @@ _ROUTES = {
     "runs": ("GET", "/runs", "List run IDs. Filter by path prefix and set include_hidden=1 to include hidden runs."),
     "run_info": ("POST", "/runs/info", "Send runs to read configs, metric names, approximate rows and manifest versions."),
     "run_values": ("POST", "/runs/values", "Send runs and metrics. index defaults to -1. Set include_count=true for a latest sample and its observation count."),
+    "column_bundle": ("POST", "/plattli/columns/bundle", "Send runs and columns. Returns a ZIP with meta.json and numbered binary members. include_indices defaults to true."),
     "what_varies": ("POST", "/runs/what_varies", "Send runs to compare top-level config fields across successful reads."),
     "refresh": ("POST", "/refresh", "Refresh visible discovery. Optionally send prefixes to rescan selected subtrees."),
     "drop_runs": ("POST", "/cache/drop-runs", "Recheck the selected runs. Fresh readers retain no cached metadata."),
@@ -197,8 +199,8 @@ class MetricsAPI:
             self.db.refresh(prefixes=prefixes)
             return _json(self._listing())
         runs = _names(body, "runs")
-        if name == "run_values":
-            policy = body.get("hot_tail", "include")
+        if name in ("run_values", "column_bundle"):
+            policy = body.get("hot_tail", "auto" if name == "column_bundle" else "include")
             if policy not in ("auto", "include", "exclude"):
                 raise _RequestError("Invalid hot_tail policy.")
             if "hot_metric_count" in body:
@@ -207,6 +209,10 @@ class MetricsAPI:
                     raise _RequestError("Expected a non-negative hot_metric_count.")
                 if policy == "auto":
                     policy = "exclude" if width > self.db._budget else "include"
+            if name == "column_bundle":
+                data, resolved = build_bundle(self.db, runs, _names(body, "columns"), policy,
+                                              _flag(body, "include_indices", True))
+                return 200, {"Content-Type": "application/zip", "X-Plattli-Hot-Tail": resolved}, data
             return _values(self.db, body, runs, policy)
         if name == "drop_runs":
             if not runs:

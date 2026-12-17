@@ -157,7 +157,7 @@ class Metrics:
             raise ValueError("errors must be 'raise' or 'collect'")
         return _names(runs, run_ids=True)
 
-    def _batch(self, runs, operation, errors, *, hot_tail=None, bulk=False):
+    def _batch(self, runs, operation, errors, *, hot_tail=None, bulk=False, consume=None):
         runs = self._selection(runs, errors)
         failed = {}
         if hot_tail == "auto" and len(runs) > 1:
@@ -185,6 +185,9 @@ class Metrics:
         results = _Results()
         failures = []
         for run, value, problems, policy in self._dataset.workers.map(read, runs, bulk=bulk):
+            if consume is not None:
+                consume(run, value, problems, policy)
+                continue
             if value is not None:
                 results[run] = value
                 if policy:
@@ -207,18 +210,16 @@ class Metrics:
         configs, failures = self._batch(runs, _config, errors)
         return _finish(_varying(configs), failures, errors)
 
-    def _metrics(self, runs, metrics, operation, dtype, errors, hot_tail, *, bulk=False, **kwargs):
+    def _metrics(self, runs, metrics, operation, dtype, errors, hot_tail, *, bulk=False, consume=None, **kwargs):
         if hot_tail not in ("include", "exclude", "auto"):
             raise ValueError("hot_tail must be 'include', 'exclude' or 'auto'")
         if not (isinstance(dtype, str) and dtype in ("standard", "storage")):
             dtype = _numpy_dtype(dtype)
         names = _names(metrics)
         if self._remote:
-            if bulk:
-                raise NotImplementedError("Remote columns are not yet available")
             selected = self._selection(runs, errors)
             index = int(kwargs["idx"]) if "idx" in kwargs else None
-            return _finish(*self._remote.samples(selected, names, dtype, hot_tail, index), errors)
+            return _finish(*self._remote.read(selected, names, dtype, hot_tail, index, bulk), errors)
 
         def read(run, reader):
             values = {}
@@ -240,7 +241,7 @@ class Metrics:
                     failures.append({"metric": name, "code": code, "message": str(exc)})
             return values, failures
 
-        results, failures = self._batch(runs, read, errors, hot_tail=hot_tail, bulk=bulk)
+        results, failures = self._batch(runs, read, errors, hot_tail=hot_tail, bulk=bulk, consume=consume)
         return _finish(results, failures, errors)
 
     def values(self, runs, metrics, index=-1, *, dtype="standard", hot_tail="include", errors="raise"):
