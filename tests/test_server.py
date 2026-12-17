@@ -73,3 +73,81 @@ def test_count_and_hot_policy_validation(tmp_path):
                         {"index": False}, {"hot_tail": "cold"}, {"hot_metric_count": -1}):
             body = {"runs": ["r"], "metrics": ["loss"], **invalid}
             request(api, "POST", "/api/runs/values", body, status=400)
+
+
+def test_individual_columns_and_archive_stream(tmp_path):
+    for i, run in enumerate(["a/b", "a%2Fb", "live"]):
+        writer = BulkWriter(tmp_path / run, config={})
+        writer.write(loss=i, blob=[1, i])
+        writer.end_step()
+        writer.finish(zip=run != "live")
+    with Metrics(tmp_path) as db:
+        api = MetricsAPI(db)
+        columns = "/api/plattli/columns"
+        with api.dispatch("GET", columns + "/values", "run=a%252Fb&column=blob") as (code, headers, data):
+            assert code == 200 and headers["X-Plattli-Dtype"] == "jsonl"
+            assert json.loads(data) == [[1, 1]]
+        assert request(api, "GET", columns + "/indices?run=a%2Fb&column=loss") == bytes(4)
+        assert request(api, "GET", columns + "/values?run=a%2Fb&column=unknown", status=404)["error"]["code"] == "column_not_found"
+        files = "/api/plattli/files/"
+        request(api, "GET", files + "a/b/", status=400)
+        request(api, "GET", files + "missing", status=404)
+        request(api, "GET", files + "live", status=404)
+        with api.dispatch("GET", files + "a%252Fb") as (status, headers, stream):
+            expected = (tmp_path / "a%2Fb/metrics.plattli").read_bytes()
+            assert status == 200 and headers["Content-Length"] == len(expected)
+            assert stream.read() == expected
+        assert stream.closed
+        request(MetricsAPI(db, operations=["runs"]), "GET", files + "a/b", status=404)
+
+
+def test_zip_slot_spans_delivery_and_releases_on_disconnect(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    writer = BulkWriter(tmp_path / "a", config={})
+    writer.write(loss=1)
+    writer.end_step()
+    writer.finish()
+    with Metrics(tmp_path, workers=2) as db, ThreadPoolExecutor(2) as clients:
+        api = MetricsAPI(db)
+        body = {"runs": ["a"], "columns": ["loss"]}
+        started = Event()
+
+        def queued():
+            started.set()
+            return request(api, "POST", "/api/plattli/columns/bundle", body)
+
+        with pytest.raises(BrokenPipeError):
+            with api.dispatch("POST", "/api/plattli/columns/bundle", body=json.dumps(body).encode()) as response:
+                assert response[0] == 200 and api.bulk_slot.locked()
+                second = clients.submit(queued)
+                assert started.wait(5)
+                poll = clients.submit(request, api, "POST", "/api/runs/values", {"runs": ["a"], "metrics": ["loss"]})
+                assert poll.result(timeout=5)["a"]["values"]["loss"]["value"] == 1
+                assert not second.done()
+                raise BrokenPipeError
+        assert second.result(timeout=5).startswith(b"PK")
+        assert not api.bulk_slot.locked()
+
+
+def test_first_hidden_listing_after_move(tmp_path):
+    visible, hidden = tmp_path / "live", tmp_path / "hidden"
+    hidden.mkdir()
+    writer = BulkWriter(visible / "a", config={})
+    writer.write(x=2)
+    writer.end_step()
+    writer.finish()
+    with Metrics(visible, hidden_roots=[hidden]) as db:
+        api = MetricsAPI(db)
+        assert request(api, "GET", "/api/runs")["runs"] == ["a"]
+        (visible / "a").rename(hidden / "a")
+        assert request(api, "GET", "/api/runs?include_hidden=1")["hidden_runs"] == ["a"]
+        assert request(api, "GET", "/api/runs")["runs"] == []
+
+
+def test_invalid_utf8_does_not_alias_another_id(tmp_path):
+    with Metrics(tmp_path) as db:
+        api = MetricsAPI(db)
+        for suffix in ("runs?prefix=a%FF", "plattli/files/a%FF", "plattli/columns/values?run=a%FF&column=x"):
+            assert request(api, "GET", "/api/" + suffix, status=400)["error"]["code"] == "invalid_request"

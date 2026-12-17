@@ -1,13 +1,15 @@
 """Embeddable HTTP routes for one local Metrics dataset."""
 
 import json
+import os
 import re
-from contextlib import contextmanager
-from urllib.parse import parse_qs
+import threading
+from contextlib import ExitStack, contextmanager
+from urllib.parse import parse_qs, unquote
 
 import numpy as np
 
-from ._bundle import build_bundle
+from ._bundle import build_bundle, column_payload
 from ._http import make_server
 from ._numeric import DTYPE_TO_NUMPY
 from .metrics import RunError, _config, _info, _varying
@@ -21,6 +23,9 @@ _ROUTES = {
     "runs": ("GET", "/runs", "List run IDs. Filter by path prefix and set include_hidden=1 to include hidden runs."),
     "run_info": ("POST", "/runs/info", "Send runs to read configs, metric names, approximate rows and manifest versions."),
     "run_values": ("POST", "/runs/values", "Send runs and metrics. index defaults to -1. Set include_count=true for a latest sample and its observation count."),
+    "column_values": ("GET", "/plattli/columns/values", "Query run and column. The X-Plattli-Dtype header describes the returned bytes."),
+    "column_indices": ("GET", "/plattli/columns/indices", "Query run and column to read the uint32 logging steps."),
+    "archive": ("GET", "/plattli/files/{run}", "Download an existing archive. URL-encode the logical run ID once."),
     "column_bundle": ("POST", "/plattli/columns/bundle", "Send runs and columns. Returns a ZIP with meta.json and numbered binary members. include_indices defaults to true."),
     "what_varies": ("POST", "/runs/what_varies", "Send runs to compare top-level config fields across successful reads."),
     "refresh": ("POST", "/refresh", "Refresh visible discovery. Optionally send prefixes to rescan selected subtrees."),
@@ -74,8 +79,12 @@ def _sample(reader, name, *, dtype, index, count, include_dtype):
         sample["count"] = size
     if include_dtype:
         # JSON numbers and raw i128 both arrive as Python scalars.
-        storage = reader.manifest().get(name, {}).get("dtype", "jsonl")
-        sample["dtype"] = _STORAGE[value.dtype] if isinstance(value, np.generic) else storage
+        # Live sequence heads can promote beyond their manifest dtype.
+        if isinstance(value, np.generic):
+            sample["dtype"] = _STORAGE[value.dtype]
+        else:
+            spec = reader.manifest().get(name, {})
+            sample["dtype"] = "i128" if spec.get("dtype") == "i128" or spec.get("values") == "sequence" else "jsonl"
     if isinstance(value, np.generic):
         value = value.item()
     if isinstance(value, int) and abs(value) >= 2**53:
@@ -114,7 +123,10 @@ class MetricsAPI:
     def __init__(self, db, *, prefix="/api", operations=None):
         if not isinstance(prefix, str) or not re.fullmatch(r"(/[A-Za-z0-9_-]+)+", prefix):
             raise ValueError("Expected an absolute API prefix such as /api")
+        if db._remote:
+            raise ValueError("MetricsAPI requires a local dataset")
         self.db = db
+        self.bulk_slot = threading.Lock()
         self.prefix = prefix
         self.operations = frozenset(_ROUTES if operations is None else operations)
         unknown = self.operations.difference(_ROUTES)
@@ -148,17 +160,20 @@ class MetricsAPI:
         Keep the context open through delivery. The payload is bytes or an open
         binary stream. The adapter owns compression and socket errors.
         """
-        try:
-            response = self._dispatch(method, path, query, body)
-        except (RunError, _RequestError) as exc:
-            if isinstance(exc, RunError):
-                status = {"invalid_run_id": 400, "run_not_found": 404, "ambiguous_run": 409}.get(exc.code, 500)
-            else:
-                status = exc.status
-            response = _json({"error": {"code": exc.code, "message": str(exc)}}, status)
-        yield response
+        with ExitStack() as stack:
+            try:
+                response = self._dispatch(method, path, query, body, stack)
+            except UnicodeDecodeError:
+                response = _json({"error": {"code": "invalid_request", "message": "Expected UTF-8."}}, 400)
+            except (RunError, _RequestError) as exc:
+                if isinstance(exc, RunError):
+                    status = {"invalid_run_id": 400, "run_not_found": 404, "ambiguous_run": 409}.get(exc.code, 500)
+                else:
+                    status = exc.status
+                response = _json({"error": {"code": exc.code, "message": str(exc)}}, status)
+            yield response
 
-    def _dispatch(self, method, path, query, raw):
+    def _dispatch(self, method, path, query, raw, stack):
         if method == "GET" and path == "/.well-known/api-catalog":
             return _json({"linkset": [
                 {"anchor": path, "item": [{"href": self.prefix, "type": "application/json"}]},
@@ -174,6 +189,11 @@ class MetricsAPI:
         if method == "GET" and (relative == "/doc" or relative.startswith("/doc/")):
             doc = self.documentation(relative[4:] or None)
             return 200, {"Content-Type": "text/markdown; charset=utf-8"}, doc.encode()
+        if relative.startswith("/plattli/files/"):
+            # Remove only the API portion. Empty, dot and trailing segments
+            # in the ID must reach strict validation unchanged.
+            run = unquote(path[len(self.prefix + "/plattli/files/"):], errors="strict")
+            relative = "/plattli/files/{run}"
         if relative not in self._routes:
             raise _RequestError("No such API path.", "api_route_not_found", 404)
         name, verb = self._routes[relative]
@@ -181,8 +201,12 @@ class MetricsAPI:
             return 204, {}, b""
         if method != verb:
             raise _RequestError(f"Expected {verb}.", "method_not_allowed", 405)
+        if name == "archive":
+            return self._archive(run, stack)
+        if name in ("column_values", "column_indices"):
+            return self._column(name, parse_qs(query, keep_blank_values=True, errors="strict"))
         if name == "runs":
-            params = parse_qs(query, keep_blank_values=True)
+            params = parse_qs(query, keep_blank_values=True, errors="strict")
             hidden = params.get("include_hidden", ["0"])[0]
             if hidden not in ("0", "1"):
                 raise _RequestError("include_hidden must be 0 or 1.")
@@ -210,6 +234,8 @@ class MetricsAPI:
                 if policy == "auto":
                     policy = "exclude" if width > self.db._budget else "include"
             if name == "column_bundle":
+                # Hold through compression and delivery, including disconnects.
+                stack.enter_context(self.bulk_slot)
                 data, resolved = build_bundle(self.db, runs, _names(body, "columns"), policy,
                                               _flag(body, "include_indices", True))
                 return 200, {"Content-Type": "application/zip", "X-Plattli-Hot-Tail": resolved}, data
@@ -232,7 +258,7 @@ class MetricsAPI:
                 return len(reader.manifest()), []
             value, _ = (_config if field == "config" else _info)(run, reader)
             # A malformed config must not make the entire response unencodable.
-            json.dumps(value if field == "config" else value["config"], allow_nan=False)
+            json.dumps(value, allow_nan=False)
             return value, []
 
         info, failures = self.db._batch(runs, describe, "collect")
@@ -242,13 +268,52 @@ class MetricsAPI:
         return _json({run: {"ok": False, "error": problems[run]} if run in problems
                       else {"ok": True, field: info[run]} for run in runs})
 
+    def _archive(self, run, stack):
+        def duplicate(reader):
+            if reader.kind == "zip":
+                # Stream the file that passed validation even if replaced by name.
+                return os.fdopen(os.dup(reader._zip_fh.fileno()), "rb")
+
+        dataset = self.db._dataset
+        stream = dataset.workers.run(dataset.read, run, duplicate)
+        if stream is None:
+            raise _RequestError("Run has no downloadable archive.", "archive_not_available", 404)
+        stack.enter_context(stream)
+        stream.seek(0)
+        return 200, {"Content-Type": "application/octet-stream",
+                     "Content-Length": os.fstat(stream.fileno()).st_size}, stream
+
+    def _column(self, operation, params):
+        if any(len(params.get(key, [])) != 1 or not params[key][0] for key in ("run", "column")):
+            raise _RequestError("Expected one run and column.")
+        run, name = params["run"][0], params["column"][0]
+        what = "values" if operation == "column_values" else "indices"
+
+        def read(reader, name, *, dtype):
+            return column_payload(reader, name, what)
+
+        rows, errors = self.db._metrics([run], [name], read, "storage", "collect", "include", bulk=True)
+        if errors:
+            problem, = errors
+            if "metric" in problem:
+                status = 404 if problem["code"] == "column_not_found" else 500
+                raise _RequestError(problem["message"], problem["code"], status)
+            raise RunError(problem["code"], problem["message"])
+        dtype, data = rows[run][name]
+        headers = {"Content-Type": "application/json" if dtype == "jsonl" else "application/octet-stream"}
+        if what == "values":
+            headers["X-Plattli-Dtype"] = dtype
+        return 200, headers, data
+
     def _listing(self, prefixes=None, include_hidden=False):
         index = self.db._dataset._index
         visible, all_runs = set(), set()
+        if include_hidden:
+            # Resolving a moved run can prune its old visible entry.
+            for prefix in prefixes or [None]:
+                all_runs.update(self.db.runs(prefix, include_hidden=True))
         for prefix in prefixes or [None]:
             visible.update(self.db.runs(prefix))
-            if include_hidden:
-                all_runs.update(self.db.runs(prefix, include_hidden=True))
         return {"runs": sorted(visible | all_runs, reverse=True),
                 "hidden_runs": sorted(all_runs - visible),
                 "hidden_available": bool(index.hidden_roots or index.hides)}

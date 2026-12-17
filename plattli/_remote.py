@@ -2,6 +2,8 @@
 
 import gzip
 import json
+import zipfile
+from functools import wraps
 from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
@@ -11,6 +13,7 @@ import numpy as np
 
 from ._bundle import decode_bundle
 from ._dataset import RunError, _validate_id
+from ._http import zstd
 from ._numeric import DTYPE_TO_NUMPY
 from .metrics import _Results, _varying
 from .reader import _convert_values, _values_array
@@ -56,6 +59,16 @@ def _samples(data, chunk, metrics, dtype, index):
     return results, errors
 
 
+def _check_response(method):
+    @wraps(method)
+    def call(self, *args):
+        try:
+            return method(self, *args)
+        except (KeyError, TypeError, ValueError, zipfile.BadZipFile) as exc:
+            raise RunError("request_failed", f"Incompatible metrics response from {self.url}: {exc}") from exc
+    return call
+
+
 class _Remote:
     def __init__(self, url, chunk_size, timeout):
         parsed = urlsplit(url)
@@ -71,7 +84,8 @@ class _Remote:
 
     def _request(self, path, body=None, *, binary=False):
         data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
-        request = Request(self.url + path, data, {"Content-Type": "application/json", "Accept-Encoding": "gzip"})
+        encoding = "zstd, gzip" if zstd else "gzip"
+        request = Request(self.url + path, data, {"Content-Type": "application/json", "Accept-Encoding": encoding})
         try:
             try:
                 response = urlopen(request, timeout=self.timeout)
@@ -79,8 +93,13 @@ class _Remote:
                 response = exc
             with response:
                 data = response.read()
-                if response.headers.get("Content-Encoding") == "gzip":
+                encoding = response.headers.get("Content-Encoding")
+                if encoding == "zstd" and zstd:
+                    data = zstd.decompress(data)
+                elif encoding == "gzip":
                     data = gzip.decompress(data)
+                elif encoding and encoding != "identity":
+                    raise ValueError(f"Unsupported encoding {encoding}")
                 if response.status >= 400:
                     error = json.loads(data)["error"]
                     raise RunError(error["code"], error["message"])
@@ -104,6 +123,7 @@ class _Remote:
             body["prefixes"] = sorted(_prefixes(prefixes))
         self._request("/refresh", body)
 
+    @_check_response
     def metadata(self, runs, field="info"):
         results, errors = _Results(), []
         for i in range(0, len(runs), self.chunk_size):
@@ -117,6 +137,7 @@ class _Remote:
                     errors.append({"source": self.url, "run": run, **item["error"]})
         return results, errors
 
+    @_check_response
     def what_varies(self, runs):
         if len(runs) > self.chunk_size:
             # A field can be constant within each chunk and differ across chunks.
@@ -128,6 +149,7 @@ class _Remote:
         errors = [{"source": self.url, "run": r, **data["errors"][r]} for r in runs if r in data["errors"]]
         return data["varying"], errors
 
+    @_check_response
     def read(self, runs, metrics, dtype, hot_tail, index, columns):
         results, errors = _Results(), []
         options = {"hot_tail": hot_tail}
@@ -148,8 +170,11 @@ class _Remote:
                             index=-1 if index is None else index)
                 data, headers = self._request("/runs/values", body)
                 rows, failures = _samples(data, chunk, metrics, dtype, index)
+            policy = headers.get("X-Plattli-Hot-Tail")
+            if policy not in ("include", "exclude") or hot_tail not in ("auto", policy):
+                raise ValueError("Missing or inconsistent X-Plattli-Hot-Tail")
             results.update(rows)
-            results.hot_tail.update(dict.fromkeys(rows, headers["X-Plattli-Hot-Tail"]))
+            results.hot_tail.update(dict.fromkeys(rows, policy))
             errors.extend({"source": self.url, **error} for error in failures)
         if options.get("hot_metric_count") is not None and errors:
             positions = {run: i for i, run in enumerate(runs)}

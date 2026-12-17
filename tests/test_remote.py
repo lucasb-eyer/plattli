@@ -62,3 +62,27 @@ def test_chunking_preserves_comparison_and_policy(metrics_server, tmp_path):
 def test_bad_remote_options(options):
     with pytest.raises(ValueError):
         Metrics("http://localhost/api", **options)
+
+
+def test_promoted_live_sample_uses_observed_storage(metrics_server, tmp_path):
+    path = tmp_path / "run"
+    path.mkdir()
+    (path / "plattli.json").write_text('{"x":{"dtype":"i64","indices":"indices","values":"sequence"}}')
+    (path / "x.indices").write_bytes(np.array([2, 4], dtype=np.uint32).tobytes())
+    (path / "x.values").write_text(json.dumps({"dtype": "i128", "values": {"start": 10**25, "step": 1}}))
+    with metrics_server(tmp_path) as url, Metrics(url) as db:
+        for dtype in ("storage", "standard"):
+            assert db.tail("run", "x", dtype=dtype)["run"]["x"] == (4, 10**25 + 1, 2)
+            assert db.values("run", "x", index=0, dtype=dtype)["run"]["x"] == (2, 10**25)
+
+
+def test_incompatible_server_fails_loudly(monkeypatch):
+    from plattli._remote import _Remote
+
+    with Metrics("http://127.0.0.1/api") as db:
+        monkeypatch.setattr(_Remote, "_request", lambda *a, **kw: ({"r": {"values": {"loss": {"step": 0, "value": 1}}}}, {}))
+        with pytest.raises(RunError, match="Incompatible metrics response"):
+            db.tail("r", "loss")
+        monkeypatch.setattr(_Remote, "_request", lambda *a, **kw: (b"<!doctype html>", {}))
+        with pytest.raises(RunError, match="Incompatible metrics response"):
+            db.columns("r", "loss")

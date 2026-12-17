@@ -1,3 +1,4 @@
+import gzip
 import io
 import json
 from contextlib import contextmanager
@@ -78,3 +79,53 @@ def test_disconnect_releases_stream():
         response.close()
         client.close()
         assert released.wait(timeout=5)
+
+
+@pytest.mark.parametrize("accept, encoding", [
+    ("gzip, zstd;q=0", "gzip"),
+    ("gzip;q=0", None),
+    ("gzip, zstd;q=0.1", "gzip"),
+    ("zstd", "zstd"),
+])
+def test_compression_negotiation(accept, encoding):
+    if encoding == "zstd":
+        try:
+            from compression.zstd import decompress
+        except ImportError:
+            decompress = pytest.importorskip("zstandard").decompress
+    elif encoding == "gzip":
+        decompress = gzip.decompress
+
+    with _connection(_API()) as client:
+        body = b"abc" * 1024
+        client.request("POST", "/team/api", body, headers={"Accept-Encoding": accept})
+        response = client.getresponse()
+        assert response.headers["Content-Encoding"] == encoding
+        assert response.headers["Vary"] == "Accept-Encoding"
+        raw = response.read()
+        assert int(response.headers["Content-Length"]) == len(raw)
+        assert json.loads(decompress(raw) if encoding else raw)[-1] == body.decode()
+
+
+def test_cors_requires_opt_in_and_exposes_live_policy():
+    origin = "https://plots.example"
+    with _connection(_API()) as client:
+        client.request("GET", "/team/api", headers={"Origin": origin})
+        response = client.getresponse()
+        assert "Access-Control-Allow-Origin" not in response.headers
+        response.read()
+
+    with _connection(_API(), allow_origin=origin) as client:
+        client.request("OPTIONS", "/team/api/runs/info", headers={"Origin": origin})
+        response = client.getresponse()
+        assert response.status == 204
+        assert "Content-Length" not in response.headers
+        assert response.headers["Access-Control-Allow-Origin"] == origin
+        assert "POST" in response.headers["Access-Control-Allow-Methods"]
+        assert response.headers["Access-Control-Allow-Headers"] == "Content-Type"
+        assert not response.read()
+        client.request("GET", "/team/api", headers={"Origin": "https://other.example"})
+        response = client.getresponse()
+        assert response.headers["Access-Control-Allow-Origin"] == origin
+        assert "X-Plattli-Hot-Tail" in response.headers["Access-Control-Expose-Headers"]
+        response.read()
