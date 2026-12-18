@@ -56,7 +56,7 @@ jobs:
           cd "$RUNNER_TEMP"
           plattli-serve --help
           python -m pytest -q --import-mode=importlib \
-            "$GITHUB_WORKSPACE"/tests/test_{metrics,metrics_hot_tail,metrics_lifecycle,metrics_table,remote,server_cli}.py
+            "$GITHUB_WORKSPACE"/tests/test_{metrics,metrics_hot_tail,metrics_lifecycle,metrics_table,metrics_sources,remote,server_cli}.py
       - uses: actions/upload-artifact@v4
         with:
           name: dist

@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.28.0
+
+- `Metrics` can query several local directories and HTTP servers in parallel.
+  Reads preserve run order and report duplicate owners and unavailable sources.
+- Added `db.resolve(runs)` to reuse source assignments for repeated reads
+  while keeping the data fresh.
+
 ## 0.27.0
 
 - Added `Metrics.table()` and `POST /runs/table` to align metrics by step

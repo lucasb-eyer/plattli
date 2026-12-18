@@ -241,7 +241,7 @@ Pass a metric name or a nonempty iterable of names, including a generator.
 
 ### `Metrics(root, ...)` for many-run reads
 
-Pass a directory or a server URL such as `http://127.0.0.1:8080/api`.
+Pass one or more directories or API URLs, e.g. `Metrics("/experiments", "https://host/api")`.
 Use `db.runs()` to list runs or pass known names directly to skip discovery.
 
 ```python
@@ -318,8 +318,8 @@ selects the window and only `loss` and `accuracy` are returned.
 `Metrics.table()` accepts integer or finite float64 step and value bounds
 and integer positions. It requires Plättli 0.27.0 or newer on the server.
 
-`timeout` is the socket timeout in seconds (default 60). A request failure
-raises `RunError`. The usual batch error handling applies to individual reads.
+`timeout` is the socket timeout in seconds (default 60). With a single server,
+a failed request raises `RunError`. Individual reads use the usual batch errors.
 Config comparisons and `hot_tail="auto"` apply to the full selection across
 chunks. The client accepts gzip and uses zstd when available (Python 3.14+
 or the optional `zstandard` package).
@@ -368,10 +368,21 @@ match complete path segments. Discovery defaults to two levels, with
 searched on demand with `include_hidden=True`. A failed scan raises
 `plattli.metrics.RunError`. Use `refresh()` to rebuild the visible listing.
 
-Direct reads check all configured roots every time. Discovery filters do
+Direct reads check all roots of a dataset every time. Discovery filters do
 not restrict access by ID. Archive files take precedence over live
 directories. Multiple owners give `ambiguous_run`, unreadable runs give
 `run_read_failed`, and confirmed misses give `run_not_found`.
+
+#### Multiple sources
+
+`Metrics("/scratch", "https://host/api")` queries independent datasets in
+parallel. Use `roots=[...]` for one dataset spanning several directories.
+`runs()` lists each ID once. Reads send the requested IDs and metric names
+to all sources and require exactly one owner per run. A failed request
+gives `request_failed` for IDs whose ownership couldn't be checked.
+
+For frequent reads, `runs = db.resolve(runs)` can save work by pinning each
+run to its source. Data stays fresh. Resolve again to detect moves or copies.
 
 #### Batch results and errors
 
@@ -508,11 +519,11 @@ encodes numeric arrays in the same format; `plattli.DTYPE_TO_NUMPY` and
   Runs are read independently, so they can reflect different points in time.
 - `values()`, `tail()`, `columns()` and `table()` include live rows by default.
   Pass `hot_tail="exclude"` for compacted rows only. Counts cover the returned data.
-- With `hot_tail="auto"`, the whole batch excludes live rows if the total number
-  of metrics in the selected runs' manifests exceeds `hot_tail_metric_budget`
+- With `hot_tail="auto"`, each source excludes live rows if the total number
+  of metrics in its selected runs' manifests exceeds `hot_tail_metric_budget`
   (default 4096). This can take an extra metadata pass. Check
   `results.hot_tail[run]` for the policy used.
-- Calls share a pool of eight workers by default. Try `workers=1` for small,
+- Calls share a pool of eight workers per dataset by default. Try `workers=1` for small,
   cached reads on fast disks. Use a `with` block or call `close()` when done.
 
 ## Data format
