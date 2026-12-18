@@ -112,6 +112,34 @@ class TestReaderDtypes(unittest.TestCase):
                                 self.assertEqual(columns["value"].tolist(), expected)
                                 self.assertEqual(columns["value"].dtype, expected_dtype)
 
+    def test_value_bounds_preserve_precision_across_selection_paths(self):
+        for direction in ({}, {"loss": "inc", "tokens": "inc"}):
+            path = self.make_run({
+                "loss": ("f32", [2, 4], [0.25, 0.5]),
+                "tokens": ("u64", [2, 4], [2**53, 2**53 + 1]),
+            }, hot=[{"step": 6, "loss": 0.5, "tokens": 2**53 + 1}], monotonic=direction)
+            with plattli.Reader(path) as reader:
+                for name, stop in (("loss", 0.49999999), ("tokens", np.float64(2**53))):
+                    steps, _ = reader.table([name], on=name, vstop=stop)
+                    self.assertEqual(steps.tolist(), [2])
+
+    def test_float_columns_compare_large_integer_bounds_exactly(self):
+        large = float(2**53)
+        values = [-np.inf, -large, large, 2 * large, np.inf]
+        rows = list(enumerate(values + [large]))
+        for dtype in ("f32", "f64"):
+            for direction in (None, "inc"):
+                path = self.make_run({"a": (dtype, range(5), values)},
+                                     monotonic={"a": direction}, hot=[{"step": 5, "a": large}])
+                with plattli.Reader(path) as reader, np.errstate(over="raise"):
+                    for limit in (2**53 + 1, 2**54 - 1, 10**40, 1e300, 10**400):
+                        for bound in (limit, -limit):
+                            with self.subTest(dtype=dtype, direction=direction, bound=bound):
+                                self.assertEqual(reader.metric("a", vstart=bound)[0].tolist(),
+                                                 [i for i, v in rows if v >= bound])
+                                self.assertEqual(reader.metric("a", vstop=bound)[0].tolist(),
+                                                 [i for i, v in rows if v <= bound])
+
     def test_uint64_standard_dtype_follows_selected_values(self):
         for zipped in (False, True):
             for direction in (None, "inc"):

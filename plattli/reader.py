@@ -95,6 +95,36 @@ def _values_array(values, dtype):
     return np.asarray(values, dtype=dtype)
 
 
+def _value_mask(values, start, stop):
+    def bound(value, lower):
+        if isinstance(value, np.generic):
+            value = value.item()
+        if values.dtype.kind == "f":
+            # Round lower bounds up and upper bounds down to a column value.
+            # Compare as Python scalars so even integers above 2**53 stay exact.
+            cast = values.dtype.type
+            with np.errstate(over="ignore", under="ignore"):
+                try:
+                    rounded = cast(value)
+                except OverflowError:  # Integer outside even float64's range.
+                    rounded = cast(np.inf if value > 0 else -np.inf)
+                if lower and float(rounded) < value:
+                    return np.nextafter(rounded, cast(np.inf))
+                if not lower and float(rounded) > value:
+                    return np.nextafter(rounded, cast(-np.inf))
+                return rounded
+        if values.dtype.kind in "iu" and isinstance(value, float) and value.is_integer():
+            return int(value)
+        return value
+
+    if start is None:
+        return values <= bound(stop, lower=False)
+    mask = values >= bound(start, lower=True)
+    if stop is not None:
+        mask &= values <= bound(stop, lower=False)
+    return mask
+
+
 class _ManifestStale(Exception):
     pass
 
@@ -634,6 +664,10 @@ class Reader:
     def _monotonic_value_chunks(self, name, spec, vstart, vstop, count):
         if count <= 0:
             return []
+        if isinstance(vstart, np.generic):
+            vstart = vstart.item()
+        if isinstance(vstop, np.generic):
+            vstop = vstop.item()
         if vstart is not None and vstop is not None and vstart > vstop:
             return []
         sequence = spec.get("values")
@@ -679,9 +713,7 @@ class Reader:
         with fh:
             def value_at(pos):
                 fh.seek(pos * itemsize)
-                value = _decode_numeric(fh.read(itemsize), dtype)[0]
-                # NumPy 1.23 and 1.24 can lose precision comparing uint64 scalars to Python ints.
-                return int(value) if dtype == "u64" else value
+                return _decode_numeric(fh.read(itemsize), dtype)[0]
             return self._monotonic_chunks(value_at, direction, vstart, vstop, count)
 
     def _monotonic_chunks(self, value_at, direction, vstart, vstop, count):
@@ -689,7 +721,10 @@ class Reader:
             lo, hi = 0, count
             while lo < hi:
                 mid = (lo + hi) // 2
-                if pred(value_at(mid)):
+                # Compare Python scalars. NumPy 1.23/1.24 can round u64
+                # through float, and NumPy 2 can narrow a bound to f32.
+                value = value_at(mid)
+                if pred(value.item() if isinstance(value, np.generic) else value):
                     hi = mid
                 else:
                     lo = mid + 1
@@ -734,11 +769,7 @@ class Reader:
             if chunks is None:
                 return None
             hot_arr = np.asarray(hot_values, dtype=_value_dtype(spec["dtype"]))
-            hot_keep = np.ones(len(hot_arr), dtype=bool)
-            if vstart is not None:
-                hot_keep &= hot_arr >= vstart
-            if vstop is not None:
-                hot_keep &= hot_arr <= vstop
+            hot_keep = _value_mask(hot_arr, vstart, vstop)
 
         indices = values = None
         if want_indices:
@@ -775,11 +806,7 @@ class Reader:
             if stop is not None:
                 mask &= indices <= stop
             return indices[mask], values[mask]
-        mask = np.ones(len(values), dtype=bool)
-        if vstart is not None:
-            mask &= values >= vstart
-        if vstop is not None:
-            mask &= values <= vstop
+        mask = _value_mask(values, vstart, vstop)
         return indices[mask], values[mask]
 
     def _read_jsonl_values(self, name):
