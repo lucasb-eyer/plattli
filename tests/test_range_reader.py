@@ -70,6 +70,24 @@ class TestRangeReader(unittest.TestCase):
                             self.assertEqual(selected.dtype, np.uint32)
                             self.assertEqual(actual.dtype, np.float32)
 
+    def test_step_bounds_on_inline_and_binary_ranges(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "plattli.json").write_text(json.dumps({
+                "a": {"indices": {"start": 5, "step": 2, "stop": 15}, "dtype": "u8"},
+                "b": {"indices": "ranges", "dtype": "u8"},
+                "run_rows": 5,
+            }))
+            (root / "b.ranges").write_bytes(struct.pack("<IIQ", 5, 2, 5))
+            for name in ("a", "b"):
+                (root / f"{name}.u8").write_bytes(bytes(range(5)))
+            with plattli.Reader(root) as reader:
+                for name in ("a", "b"):
+                    self.assertEqual(reader.table([name], start=np.uint32(1))[0].tolist(), [5, 7, 9, 11, 13])
+                    self.assertEqual(reader.table([name], stop=np.uint32(1))[0].tolist(), [])
+                    self.assertEqual(reader.metric_indices(name, start=-10**400, stop=10**400).tolist(), [5, 7, 9, 11, 13])
+                    self.assertEqual(reader.metric_indices(name, start=5.1, stop=10.9).tolist(), [7, 9])
+
     def test_table_aligns_ranges_inline_and_explicit(self):
         for zipped in (False, True):
             with self.subTest(zipped=zipped), tempfile.TemporaryDirectory() as tmp:

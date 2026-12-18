@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import sys
 import zipfile
@@ -422,7 +423,7 @@ class Reader:
         idx = max(0, int(np.searchsorted(records["start"], value, side="right")) - 1)
         first = int(records[idx - 1]["end_row"]) if idx else 0
         start, step, end = (int(records[idx][field]) for field in ("start", "step", "end_row"))
-        local = int(np.floor((value - start) / step)) + 1 if inclusive else self._ceil_div(int(np.ceil(value - start)), step)
+        local = (value - start) // step + 1 if inclusive else self._ceil_div(value - start, step)
         return min(end, first + max(0, local))
 
     def _range_indices_chunks(self, records, chunks):
@@ -467,6 +468,11 @@ class Reader:
         return np.frombuffer(data, dtype=np.uint32)
 
     def _step_chunks_for_spec(self, name, indices_spec, start, stop, count):
+        # Step bounds are inclusive. Use Python ints before subtracting a
+        # segment start to avoid uint32 wraparound and float rounding.
+        if indices_spec != "indices":
+            start = math.ceil(start) if start is not None else None
+            stop = math.floor(stop) if stop is not None else None
         if start is not None and stop is not None and start > stop:
             return []
         if indices_spec == "ranges":
@@ -486,8 +492,8 @@ class Reader:
                     seg_count = min(raw_count, max(0, count - offset))
                     if seg_count <= 0:
                         break
-                    left = 0 if start is None else self._ceil_div(int(np.ceil(start - seg_start)), seg_step)
-                    right = seg_count if stop is None else int(np.floor((stop - seg_start) / seg_step)) + 1
+                    left = 0 if start is None else self._ceil_div(start - seg_start, seg_step)
+                    right = seg_count if stop is None else (stop - seg_start) // seg_step + 1
                     left = min(max(left, 0), seg_count)
                     right = min(max(right, 0), seg_count)
                     if left < right:
