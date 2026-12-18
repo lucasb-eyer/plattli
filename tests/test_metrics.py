@@ -130,7 +130,8 @@ def test_known_ids_open_one_reader_per_run_without_discovery(tmp_path, zipped, m
         db.info("r")
         db.values("r", "loss")
         db.columns("r", "loss")
-        assert len(opened) == 4
+        db.table(["r", "r"], ["loss", "sparse"])
+        assert len(opened) == 5
         _, problems = db.info(["missing"], errors="collect")
         assert problems[0]["source"] == str(tmp_path)
 
@@ -184,7 +185,7 @@ def test_finalization_between_archive_and_directory_probes(tmp_path, monkeypatch
         assert db.runs() == ["metrics"]
 
 
-@pytest.mark.parametrize("method", ["values", "tail", "columns"])
+@pytest.mark.parametrize("method", ["values", "tail", "columns", "table"])
 def test_finalization_removes_column_before_manifest(tmp_path, monkeypatch, method):
     writer = DirectWriter(tmp_path / "r", config={}, write_threads=0)
     writer.write(loss=1.)
@@ -203,9 +204,10 @@ def test_finalization_removes_column_before_manifest(tmp_path, monkeypatch, meth
 
     monkeypatch.setattr(Reader, "manifest", finalize)
     with Metrics(tmp_path) as db:
-        sample = getattr(db, method)("r", "loss")["r"]["loss"]
+        row = getattr(db, method)("r", "loss")["r"]
         assert seen == ["dir", "zip"]
-        if method == "columns":
+        sample = (row[0], row[1]["loss"]) if method == "table" else row["loss"]
+        if method in ("columns", "table"):
             assert sample[0].tolist() == [0]
             assert sample[1].tolist() == [1.]
         else:

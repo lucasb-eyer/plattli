@@ -1,11 +1,13 @@
-"""Query independent metrics across runs in a local or remote dataset."""
+"""Query metrics across runs in a local or remote dataset."""
 
 import hashlib
 import json
-from numbers import Integral
+import math
+from collections.abc import Mapping
+from numbers import Integral, Real
 
 from ._dataset import RunError, _Dataset
-from .reader import Reader, _numpy_dtype
+from .reader import Reader, _UnknownMetric, _numpy_dtype
 
 __all__ = ("Metrics", "BatchError", "RunError")
 
@@ -39,6 +41,42 @@ def _names(names, *, run_ids=False):
             raise ValueError("Expected a nonempty metric name")
         result[name] = None
     return list(result)
+
+
+def _check_hot_tail(hot_tail):
+    if hot_tail not in ("include", "exclude", "auto"):
+        raise ValueError("hot_tail must be 'include', 'exclude' or 'auto'")
+
+
+def _dtype(dtype):
+    if isinstance(dtype, str) and dtype in ("standard", "storage"):
+        return dtype
+    return _numpy_dtype(dtype)
+
+
+def _table_options(names, on="step", **bounds):
+    if not names:
+        raise ValueError("table() needs at least one metric name")
+    if not isinstance(on, str) or not on:
+        raise ValueError("on must be 'step' or a metric name")
+    kind = Reader._selector_kind(**bounds)
+    if kind == "value" and on == "step":
+        raise ValueError("vstart/vstop need a metric as the `on` column")
+    # Convert NumPy scalars once for both backends. Never round an integer
+    # bound through float, even for a value selector on an i128 column.
+    options = {"on": on}
+    for key, value in bounds.items():
+        if value is None:
+            continue
+        if isinstance(value, Integral) and not isinstance(value, bool):
+            options[key] = int(value)
+        elif kind == "position":
+            raise TypeError(f"{key} must be an integer")
+        elif isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value):
+            options[key] = float(value)
+        else:
+            raise ValueError(f"{key} must be a finite number")
+    return options
 
 
 def _info(run, reader):
@@ -210,11 +248,15 @@ class Metrics:
         configs, failures = self._batch(runs, _config, errors)
         return _finish(_varying(configs), failures, errors)
 
+    def _should_reopen(self, run, reader, exc):
+        # Finalization publishes the archive before removing files.
+        # The manifest may outlive the column that just disappeared.
+        return (reader.kind == "dir" and isinstance(exc, (FileNotFoundError, NotADirectoryError))
+                and self._dataset.replaced(run, reader))
+
     def _metrics(self, runs, metrics, operation, dtype, errors, hot_tail, *, bulk=False, consume=None, **kwargs):
-        if hot_tail not in ("include", "exclude", "auto"):
-            raise ValueError("hot_tail must be 'include', 'exclude' or 'auto'")
-        if not (isinstance(dtype, str) and dtype in ("standard", "storage")):
-            dtype = _numpy_dtype(dtype)
+        _check_hot_tail(hot_tail)
+        dtype = _dtype(dtype)
         names = _names(metrics)
         if self._remote:
             selected = self._selection(runs, errors)
@@ -228,13 +270,10 @@ class Metrics:
                 try:
                     values[name] = operation(reader, name, dtype=dtype, **kwargs)
                 except Exception as exc:
-                    # Finalization publishes the archive before removing files.
-                    # The manifest may outlive the column that just disappeared.
-                    if (reader.kind == "dir" and isinstance(exc, (FileNotFoundError, NotADirectoryError))
-                            and self._dataset.replaced(run, reader)):
+                    if self._should_reopen(run, reader, exc):
                         raise
                     code = "column_read_failed"
-                    if isinstance(exc, KeyError) and name not in reader.manifest():
+                    if isinstance(exc, _UnknownMetric):
                         code = "column_not_found"
                     elif isinstance(exc, IndexError):
                         code = "index_out_of_range"
@@ -257,3 +296,37 @@ class Metrics:
     def columns(self, runs, metrics, *, dtype="standard", hot_tail="include", errors="raise"):
         """Read independent (steps, values) arrays without aligning logging cadences."""
         return self._metrics(runs, metrics, Reader.metric, dtype, errors, hot_tail, bulk=True)
+
+    def table(self, runs, metrics, on="step", *, start=None, stop=None, istart=None, istop=None,
+              vstart=None, vstop=None, dtype="standard", hot_tail="include", errors="raise"):
+        """Read (steps, {metric: values}) per run, keeping only shared steps.
+
+        Select rows as in Reader.table. A failed column fails that run's table.
+        """
+        names = _names(metrics)
+        options = _table_options(names, on, start=start, stop=stop, istart=istart, istop=istop,
+                                 vstart=vstart, vstop=vstop)
+        _check_hot_tail(hot_tail)
+        if isinstance(dtype, Mapping):
+            unknown = dtype.keys() - set(names)
+            if unknown:
+                raise ValueError(f"dtype specified for unrequested table metrics: {sorted(unknown)}")
+            dtype = {name: _dtype(value) for name, value in dtype.items()}
+        else:
+            dtype = _dtype(dtype)
+        if self._remote:
+            raise NotImplementedError("Tables require a local dataset")
+        return _finish(*self._tables(runs, names, options, dtype, hot_tail, errors), errors)
+
+    def _tables(self, runs, names, options, dtype, hot_tail, errors):
+        def read(run, reader):
+            try:
+                return reader.table(names, dtype=dtype, **options), []
+            except _UnknownMetric as exc:
+                return None, [{"metric": exc.name, "code": "column_not_found", "message": str(exc)}]
+            except Exception as exc:
+                if self._should_reopen(run, reader, exc):
+                    raise
+                return None, [{"code": "table_read_failed", "message": str(exc)}]
+
+        return self._batch(runs, read, errors, hot_tail=hot_tail, bulk=True)

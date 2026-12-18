@@ -19,7 +19,8 @@ def runs(tmp_path):
     return ids
 
 
-def test_tail_can_run_during_blocked_and_queued_columns(tmp_path, runs, monkeypatch):
+@pytest.mark.parametrize("method", ["columns", "table"])
+def test_tail_can_run_during_blocked_and_queued_reads(tmp_path, runs, monkeypatch, method):
     metric = Reader.metric
     busy, queued, release = Event(), Event(), Event()
     started = []
@@ -39,7 +40,7 @@ def test_tail_can_run_during_blocked_and_queued_columns(tmp_path, runs, monkeypa
             queued.set()
             return db.columns(runs, ["score"])
 
-        first = clients.submit(db.columns, runs, ["loss"])
+        first = clients.submit(getattr(db, method), runs, ["loss"])
         try:
             assert busy.wait(5)
             second = clients.submit(second_batch)

@@ -125,6 +125,12 @@ def _value_mask(values, start, stop):
     return mask
 
 
+class _UnknownMetric(KeyError):
+    def __init__(self, name, run):
+        self.name = name
+        super().__init__(f"unknown metric {name} in run {run}")
+
+
 class _ManifestStale(Exception):
     pass
 
@@ -374,7 +380,8 @@ class Reader:
             return 0
         return size - (size % unit)
 
-    def _selector_kind(self, start, stop, istart, istop, vstart, vstop):
+    @staticmethod
+    def _selector_kind(start=None, stop=None, istart=None, istop=None, vstart=None, vstop=None):
         kinds = []
         if start is not None or stop is not None:
             kinds.append("step")
@@ -1020,7 +1027,7 @@ class Reader:
         if allow_hot:
             if name in self._hot_columns:
                 return None
-        raise KeyError(f"unknown metric {name} in run {self._run_name}")
+        raise _UnknownMetric(name, self._run_name)
 
     def config(self):
         if self._config is None:
