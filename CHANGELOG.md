@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.27.0
+
+- Added `Metrics.table()` and `POST /runs/table` to align metrics by step
+  within each run. Select by step, row position or metric value. Remote
+  queries align on the server and transfer only the selected rows.
+- `Reader.table()` accepts a single metric name and reads position slices
+  of one column directly.
+
 ## 0.26.1
 
 - Fixed step ranges that could wrap around with unsigned NumPy bounds

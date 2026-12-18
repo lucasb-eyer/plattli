@@ -237,7 +237,7 @@ with Reader("/experiments/123456") as r:
 
 `table(..., dtype=...)` accepts either one dtype for every requested metric or a
 mapping from metric names to dtypes. It never changes the dtype of the returned steps.
-`names` can be any nonempty iterable, including a generator.
+Pass a metric name or a nonempty iterable of names, including a generator.
 
 ### `Metrics(root, ...)` for many-run reads
 
@@ -257,15 +257,20 @@ with Metrics("/experiments") as db:
     first = db.values(runs, ["loss"], index=0)
     curves = db.columns(runs, ["loss", "accuracy"])
     steps, loss = curves["sweep/42"]["loss"]
+    aligned = db.table(runs, ["loss", "accuracy"], start=100, stop=200)
+    steps, cols = aligned["sweep/42"]
     print(db.what_varies(runs))
 ```
 
 - Pass a name or an iterable of names for `runs` and `metrics`.
-  Look up `result[run][metric]` even for a single run or metric.
+  Look up `result[run]` even for a single run.
 - `values(runs, metrics, index=-1)` returns `(step, value)` at a row position in each metric.
 - `tail(runs, metrics)` returns the latest `(step, value, count)` per metric.
 - `columns(runs, metrics)` returns each metric's own `(steps, values)` arrays.
-  All three accept the same `dtype` as `Reader.metric()`.
+  For these three methods, use `result[run][metric]` and the same `dtype` as `Reader.metric()`.
+- `table(runs, metrics, on="step", ...)` returns `(steps, {name: values})` per run.
+  It keeps only shared steps and accepts the same selectors and per-column dtypes as
+  [`Reader.table()`](#readertable-for-aligned-reads). A missing metric fails that run's table.
 - `info(runs)[run]` gives the run's `id`, `config`, metric names (`metrics`),
   approximate maximum `rows`, `when_exported` and manifest hash (`version`).
 - `what_varies(runs)` maps differing top-level config keys to their values by
@@ -304,7 +309,14 @@ from plattli.metrics import Metrics
 
 with Metrics("http://127.0.0.1:8080/api", chunk_size=64, timeout=30) as db:
     latest = db.tail(["sweep/42", "sweep/43"], "loss")
+    tables = db.table(["sweep/42", "sweep/43"], ["loss", "accuracy"],
+                      on="walltime", vstart=10, vstop=20)
 ```
+
+The server selects and aligns the rows before sending them. Here `walltime`
+selects the window and only `loss` and `accuracy` are returned.
+`Metrics.table()` accepts integer or finite float64 step and value bounds
+and integer positions. It requires Plättli 0.27.0 or newer on the server.
 
 `timeout` is the socket timeout in seconds (default 60). A request failure
 raises `RunError`. The usual batch error handling applies to individual reads.
@@ -365,9 +377,13 @@ directories. Multiple owners give `ambiguous_run`, unreadable runs give
 
 `Metrics` keeps the first occurrence of each name in input order. Empty
 selections never mean "all". Failed runs are omitted from the results.
-If one metric fails, successful metrics from that run are still available.
+For `values()`, `tail()` and `columns()`, a failed metric leaves the others
+available. For `table()`, a failed metric drops the whole table for that run.
 A logged `None` is a successful value. Each entry in `errors` is a dict with
 `source`, `run`, `code`, `message` and, when applicable, `metric`.
+
+Over HTTP, binary floating-point columns preserve NaN and infinities.
+In JSON observations these values cause the affected column or table to fail.
 
 ### Helpers
 - `plattli.is_run(path)` -> whether the `path` is a plattli run (a correct folder structure, or a `metrics.plattli` zipfile).
@@ -490,7 +506,7 @@ encodes numeric arrays in the same format; `plattli.DTYPE_TO_NUMPY` and
 
 - Each call opens fresh readers. Use `db.refresh()` only to update the listing.
   Runs are read independently, so they can reflect different points in time.
-- `values()`, `tail()` and `columns()` include live rows by default.
+- `values()`, `tail()`, `columns()` and `table()` include live rows by default.
   Pass `hot_tail="exclude"` for compacted rows only. Counts cover the returned data.
 - With `hot_tail="auto"`, the whole batch excludes live rows if the total number
   of metrics in the selected runs' manifests exceeds `hot_tail_metric_budget`
