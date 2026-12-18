@@ -1,10 +1,10 @@
 # Plättli metrics server and Python client
 
-Revised 2026-12-18 after Part 7. Plättli v0.25.0 added local multi-run queries and v0.26.0 added the standalone server and HTTP client. FBI embeds the same API as of `0565937`. The v0.26.1 patch fixes range selection in `Reader`. The v0.27.0 candidate adds aligned tables.
+Revised 2026-12-18 after the Part 8 routing experiments. Plättli v0.25.0 added local multi-run queries and v0.26.0 added the standalone server and HTTP client. FBI embeds the same API as of `0565937`. Plättli v0.26.1 fixed range selection in `Reader` and v0.27.0 added aligned tables.
 
 **A scheduler or notebook can poll known runs without scanning the experiment repository.** `Reader` handles one run. [Metrics](README.md#metricsroot--for-many-run-reads) queries one dataset, either directly on disk or via [HTTP](README.md#remote-datasets). A dataset can span multiple filesystem roots.
 
-**Next is Part 8, multiple backends.** Route across independent local datasets and HTTP hosts in the Python client. Keep strict ownership checks separate from discovery. Direct browser access to standalone hosts remains optional.
+**Next is Part 8, [multiple backends](#multiple-backends).** Route across independent local datasets and HTTP hosts in the Python client. Keep strict ownership checks separate from discovery. Direct browser access to standalone hosts remains optional.
 
 ## Delivery order
 
@@ -287,7 +287,54 @@ Keep explicit steps for live bundles, compact archive sequences and raw i128 tra
 
 ### Multiple backends
 
-Allow a mix of paths and URLs, e.g. `Metrics("/scratch/runs", "https://host/team/api")`. Route in the Python client, scoped to each operation. Require strict resolution on every source before routing. Resolve explicit IDs with parallel batched `info` requests across all candidates. Require one owner and confirmed absence elsewhere. Report duplicates, timeouts and unreadable sources before fetching arrays for the affected run. Never combine columns across owners. On disappearance between lookup and read, resolve and retry affected runs once. Group by owner, fetch only needed arrays and restore request order. Compare merged configs once so a key constant within each host can still vary across hosts.
+**Proposed for v0.28.0.** A path or URL still selects one dataset. Multiple positional sources opt into routing. Keep `roots=[...]` for one dataset spanning filesystem roots. Route on the client using existing server operations. No network requests during construction.
+
+```python
+with Metrics("/scratch/runs", "https://host/team/api") as db:
+    ids = ["sweep/42", "sweep/43"]
+    latest = db.tail(ids, "loss")               # Check every source this time.
+    runs = db.resolve(ids)                      # Check once and pin the sources.
+    curves = db.columns(runs, ["loss", "lr"])   # Read fresh data on those sources.
+    aligned = db.table(runs, ["loss", "lr"])
+    varying = db.what_varies(runs)
+```
+
+**Plain IDs.** Require one owner and confirmed absence everywhere else on each operation. Contact sources concurrently with bounded work. Only a run-level `run_not_found` proves absence. A timeout, failed request or unreadable run prevents a decision for the affected IDs. Two owners give `ambiguous_run`, even if only one logged the requested metric. Do not select the fastest reply or combine columns across sources. Listing and refresh stay separate. A listing can be stale or omit hidden runs.
+
+| Operation on plain IDs | Proposed strategy |
+| --- | --- |
+| `info()`, `what_varies()` | Request the needed metadata from each source once. For `what_varies`, fetch the config field and compare successful runs together across sources and chunks. |
+| `values()`, `tail()` with include or exclude | Ask all sources for samples in parallel. Decide ownership from the replies before returning any results. A successful run row with only per-metric errors still identifies an owner. This sends requested metric names to every source. |
+| `columns()`, `table()`, any `hot_tail="auto"` | First probe all sources with `POST /runs/info` and `field="metric_count"`, or the equivalent local manifest read. Fetch only from unique owners. For auto, sum widths over the unique IDs assigned to each source before chunking. Count zero still indicates ownership. |
+
+Reuse the count only within that operation. An ambiguous run must not consume a healthy sibling's hot budget. If an owner disappears between the probe and read, resolve the affected IDs again and retry once. Preserve request order, per-source errors, partial results and `.hot_tail`. Keep the single-source path unchanged.
+
+**Resolved IDs.** Offer `db.resolve(ids)` as an explicit choice for repeated work. Return an immutable selection tied to this client, accepted by all six run-based queries. Store just the ordered IDs and source assignments. Use the usual batch errors and allow `errors="collect"` to return the resolved subset and failures. Open fresh readers, recompute auto budgets and use the source's normal archive precedence on each call. New duplicates or outages on other sources go unnoticed. A run that leaves the pinned source should give an error until the caller resolves the IDs again. A replacement under the same ID on the same source remains visible. Keep normal calls strict and avoid a hidden routing cache.
+
+#### Routing measurements, 2026-12-18
+
+Client prototypes on v0.27.0 using one local dataset and one `plattli-serve` on Riesling over SSH, eight workers each. Synthetic data, warm filesystems, shuffled order within each round, one discarded warmup. Median elapsed ms including client decoding. The last column measures a subsequent read after resolution. The one-pass strategy sends the actual query to both sources, including for the bulk comparison.
+
+| Operation | Rounds | Full info then read | Count then read | One pass | Already resolved |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Live tail, one remote run with 128 metrics | 9 | 177 | 192 | 120 | 87 |
+| Live tail, 8 local and 8 remote runs with 128 metrics each | 9 | 292 | 373 | 170 | 185 |
+| Live tail, 100 local and 100 remote one-metric runs | 7 | 378 | 322 | 189 | 192 |
+| Compacted tail, one remote run with 12,000 metrics | 9 | 714 | 615 | 281 | 312 |
+| Last 200 rows of one remote 20,000-row column via table | 9 | 172 | 156 | 79 | 72 |
+
+For the 12,000-metric run, switching from full info to a count reduced the probe alone from 10,883 response bytes to 41 and from 404 to 305 ms. Full info also fails on a readable run without a config. The count probe still opens and validates the manifest. On local tmpfs this took 33 ms of which 27 ms went to metric-name validation. Checking paths alone accepted a corrupt ZIP and a malformed manifest. For small runs network jitter dominated differences between probe formats. On the mixed 16-run sweep, one-pass beat count then read in all nine rounds. Reading known owners while concurrently probing the other sources took 176 ms and required two HTTP calls versus one for the 170 ms one-pass read.
+
+**Five consecutive calls, including initial resolution.** Median total ms across five shuffled rounds. The four-host case used four independent loopback servers, each owning 50 runs. Compare methods within each row.
+
+| Workload | Full info each time | Count each time | One pass each time | Resolve once |
+| --- | ---: | ---: | ---: | ---: |
+| Tail, only the local source owns the run | 389 | 396 | 356 | 100 |
+| Tail, 8 local and 8 remote runs | 1,580 | 1,634 | 967 | 1,001 |
+| Table, last 200 remote rows | 788 | 716 | 385 | 477 |
+| Tail, 200 runs across four loopback hosts | 412 | 343 | 284 | 207 |
+
+Resolving once helps most when it skips hosts or many misses. Both one-pass polling and pinned polling still need the remote host for a mixed batch. For bulk reads the one-pass timing assumes no duplicates. With a duplicate ID, both sources returned a full 20,000-row column that the client would have to discard. Keep the upfront probe for plain-ID bulk reads and let callers reuse a resolution when appropriate.
 
 ### Direct browser access
 
