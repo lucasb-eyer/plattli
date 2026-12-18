@@ -12,7 +12,7 @@ import numpy as np
 from ._bundle import build_bundle, column_payload
 from ._http import make_server
 from ._numeric import DTYPE_TO_NUMPY
-from .metrics import RunError, _config, _info, _varying
+from .metrics import RunError, _config, _info, _table_options, _varying
 
 __all__ = ("MetricsAPI", "make_server")
 
@@ -39,6 +39,18 @@ Values include JSON objects, arrays and null. Top-level large integers and nonfi
 are strings tagged with `encoding` equal to `decimal_int` or `nonfinite_float`. Other strings
 are literal. A failed sample has an `error` code and `message` in place of step and value.
 Live rows are included by default."""),
+    "run_table": ("POST", "/runs/table", """Send `{"runs":["a"],"metrics":["loss","accuracy"],"start":10,"stop":20}`.
+Each run keeps only steps shared by all requested metrics. Choose one pair of bounds:
+inclusive steps (`start`, `stop`), slice positions (`istart`, `istop`, exclusive stop)
+or inclusive values (`vstart`, `vstop`). By default `on="step"` selects the joined rows.
+Set `on` to a metric to select its rows before alignment. Value bounds require this.
+The metric need not be in the output. Live rows are included by default.
+
+Read `meta.json` in the ZIP by run. A failed table has `ok=false` and an `error`.
+A successful table has `ok=true`, one uint32 `steps` descriptor and a `columns` map of
+equal-length arrays. Each descriptor gives `dtype` and either a Plättli sequence in
+`values` or a ZIP member `path` and byte count `bytes`. Payloads use numeric storage
+bytes or one array of JSON observations for `jsonl`."""),
     "column_bundle": ("POST", "/plattli/columns/bundle", """Send `{"runs":["a"],"columns":["loss"],"hot_tail":"include"}`. Returns a ZIP.
 Read `meta.json` by run and column. A failed item has `ok=false` and an `error` object.
 A successful one has `ok=true`, a Plättli `spec` and `values` and `indices` descriptors.
@@ -181,7 +193,7 @@ class MetricsAPI:
                  "Use JSON objects for POST bodies. Send unique names and literal run IDs in JSON. "
                  "Request failures return an HTTP error with `error.code` and `error.message`. "
                  "Check individual results even on HTTP 200.\n\n")
-        if any(self._routes[path][0] in ("run_values", "column_bundle")
+        if any(self._routes[path][0] in ("run_values", "run_table", "column_bundle")
                for path in self._routes if endpoint is None or path == endpoint):
             intro += (f"Set `hot_tail` to `include`, `exclude` or `auto`. Auto excludes recent rows when the "
                       f"combined manifest width exceeds {self.db._budget} metrics. For chunked requests, send "
@@ -262,7 +274,7 @@ class MetricsAPI:
             self.db.refresh(prefixes=prefixes)
             return _json(self._listing())
         runs = _names(body, "runs")
-        if name in ("run_values", "column_bundle"):
+        if name in ("run_values", "run_table", "column_bundle"):
             policy = body.get("hot_tail", "auto" if name == "column_bundle" else "include")
             if policy not in ("auto", "include", "exclude"):
                 raise _RequestError("Invalid hot_tail policy.")
@@ -272,13 +284,22 @@ class MetricsAPI:
                     raise _RequestError("Expected a non-negative hot_metric_count.")
                 if policy == "auto":
                     policy = "exclude" if width > self.db._budget else "include"
-            if name == "column_bundle":
-                # Hold through compression and delivery, including disconnects.
-                stack.enter_context(self.bulk_slot)
-                data, resolved = build_bundle(self.db, runs, _names(body, "columns"), policy,
-                                              _flag(body, "include_indices", True))
-                return 200, {"Content-Type": "application/zip", "X-Plattli-Hot-Tail": resolved}, data
-            return _values(self.db, body, runs, policy)
+            if name == "run_values":
+                return _values(self.db, body, runs, policy)
+            if name == "run_table":
+                metrics = _names(body, "metrics")
+                selectors = {k: v for k, v in body.items() if k not in ("runs", "metrics", "hot_tail", "hot_metric_count")}
+                try:
+                    options = {"table": _table_options(metrics, **selectors)}
+                except (TypeError, ValueError) as exc:
+                    raise _RequestError(str(exc)) from exc
+            else:
+                metrics = _names(body, "columns")
+                options = {"include_indices": _flag(body, "include_indices", True)}
+            # Hold through compression and delivery, including disconnects.
+            stack.enter_context(self.bulk_slot)
+            data, resolved = build_bundle(self.db, runs, metrics, policy, **options)
+            return 200, {"Content-Type": "application/zip", "X-Plattli-Hot-Tail": resolved}, data
         if name == "drop_runs":
             if not runs:
                 raise _RequestError("Expected at least one run.")

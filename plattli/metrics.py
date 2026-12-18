@@ -72,10 +72,11 @@ def _table_options(names, on="step", **bounds):
             options[key] = int(value)
         elif kind == "position":
             raise TypeError(f"{key} must be an integer")
-        elif isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value):
+        elif (isinstance(value, Real) and not isinstance(value, bool)
+              and math.isfinite(value) and float(value) == value):
             options[key] = float(value)
         else:
-            raise ValueError(f"{key} must be a finite number")
+            raise ValueError(f"{key} must be an integer or a finite float64 value")
     return options
 
 
@@ -261,7 +262,7 @@ class Metrics:
         if self._remote:
             selected = self._selection(runs, errors)
             index = int(kwargs["idx"]) if "idx" in kwargs else None
-            return _finish(*self._remote.read(selected, names, dtype, hot_tail, index, bulk), errors)
+            return _finish(*self._remote.read(selected, names, dtype, hot_tail, index=index, columns=bulk), errors)
 
         def read(run, reader):
             values = {}
@@ -315,13 +316,15 @@ class Metrics:
         else:
             dtype = _dtype(dtype)
         if self._remote:
-            raise NotImplementedError("Tables require a local dataset")
+            selected = self._selection(runs, errors)
+            return _finish(*self._remote.read(selected, names, dtype, hot_tail, table=options), errors)
         return _finish(*self._tables(runs, names, options, dtype, hot_tail, errors), errors)
 
-    def _tables(self, runs, names, options, dtype, hot_tail, errors):
+    def _tables(self, runs, names, options, dtype, hot_tail, errors, *, encode=None, consume=None):
         def read(run, reader):
             try:
-                return reader.table(names, dtype=dtype, **options), []
+                table = reader.table(names, dtype=dtype, **options)
+                return (encode(reader, *table) if encode else table), []
             except _UnknownMetric as exc:
                 return None, [{"metric": exc.name, "code": "column_not_found", "message": str(exc)}]
             except Exception as exc:
@@ -329,4 +332,4 @@ class Metrics:
                     raise
                 return None, [{"code": "table_read_failed", "message": str(exc)}]
 
-        return self._batch(runs, read, errors, hot_tail=hot_tail, bulk=True)
+        return self._batch(runs, read, errors, hot_tail=hot_tail, bulk=True, consume=consume)

@@ -177,3 +177,58 @@ def test_compacted_only_reads_keep_matching_steps_during_append(tmp_path, monkey
     result, errors = decode_bundle(data, ["r"], ["x"], "storage")
     assert not errors
     assert [a.tolist() for a in result["r"]["x"]] == [[2, 4], [1, 2]]
+
+
+def test_table_writes_shared_steps_and_rechecks_sequences_after_alignment(tmp_path):
+    writer = BulkWriter(tmp_path / "a/b", config={})
+    for i, step in enumerate([2, 4, 7, 10]):
+        writer.step = step
+        writer.write(**{"train/row": 10**24 + i, "tokens": 10**25 + 2 * step})
+        if step != 7:
+            writer.write(tags=[step, None])
+        writer.end_step()
+    writer.finish()
+    names = ["train/row", "tokens", "tags"]
+    with Metrics(tmp_path) as db:
+        data, policy = build_bundle(db, ["a/b", "bad"], names, "include", table={})
+    assert policy == "include"
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        meta = json.loads(archive.read("meta.json"))
+        assert meta["bad"]["error"]["code"] == "run_not_found"
+        table = meta["a/b"]
+        assert archive.read(table["steps"]["path"]) == struct.pack("<3I", 2, 4, 10)
+        columns = table["columns"]
+        assert columns["tokens"]["values"] == {"on": "step", "start": 10**25, "step": 2, "count": 3}
+        # [0, 1, 3] is no longer a sequence on either rows or steps.
+        raw = columns["train/row"]
+        assert raw["dtype"] == "i128"
+        assert archive.read(raw["path"]) == encode_numeric([10**24 + i for i in (0, 1, 3)], "i128")
+        assert len(archive.namelist()) == 4
+    result, errors = decode_bundle(data, ["a/b", "bad"], names, "standard", table=True)
+    assert [e["run"] for e in errors] == ["bad"]
+    assert result["a/b"][1]["tags"].tolist() == [[2, None], [4, None], [10, None]]
+
+
+def test_table_fetches_only_the_requested_value_window(tmp_path, monkeypatch):
+    path = tmp_path / "r"
+    path.mkdir()
+    (path / "plattli.json").write_text(json.dumps({
+        "loss": {"dtype": "f32", "indices": {"start": 0, "step": 1, "stop": 20_000}},
+        "run_rows": 20_000,
+    }))
+    np.arange(20_000, dtype=np.float32).tofile(path / "loss.f32")
+    reads = []
+    original = Reader._read_numeric_bytes
+
+    def record(reader, name, dtype, offset, count):
+        reads.append((offset, count))
+        return original(reader, name, dtype, offset, count)
+
+    monkeypatch.setattr(Reader, "_read_numeric_bytes", record)
+    with Metrics(tmp_path) as db:
+        data, _ = build_bundle(db, ["r"], ["loss"], "include", table={"start": 19000, "stop": 19199})
+    assert reads == [(19000, 200)]
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        table = json.loads(archive.read("meta.json"))["r"]
+        assert table["steps"]["values"] == {"start": 19000, "step": 1, "count": 200}
+        assert table["columns"]["loss"]["bytes"] == 800

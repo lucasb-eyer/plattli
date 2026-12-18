@@ -106,6 +106,9 @@ def test_missing_storage_isolated_from_other_columns(metrics_factory, tmp_path, 
             result, errors = method(["r"], ["bad", "good"], errors="collect")
             assert list(result["r"]) == ["good"]
             assert [e["code"] for e in errors] == ["column_read_failed"]
+        result, errors = db.table("r", ["bad", "good"], errors="collect")
+        assert not result
+        assert [e["code"] for e in errors] == ["table_read_failed"]
 
 
 @pytest.mark.parametrize("zipped", [False, True])

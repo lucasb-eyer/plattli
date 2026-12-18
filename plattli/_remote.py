@@ -66,9 +66,9 @@ def _samples(data, chunk, metrics, dtype, index):
 
 def _check_response(method):
     @wraps(method)
-    def call(self, *args):
+    def call(self, *args, **kwargs):
         try:
-            return method(self, *args)
+            return method(self, *args, **kwargs)
         except (KeyError, TypeError, ValueError, zipfile.BadZipFile) as exc:
             raise RunError("request_failed", f"Incompatible metrics response from {self.url}: {exc}") from exc
     return call
@@ -156,7 +156,7 @@ class _Remote:
         return data["varying"], errors
 
     @_check_response
-    def read(self, runs, metrics, dtype, hot_tail, index, columns):
+    def read(self, runs, metrics, dtype, hot_tail, *, index=None, columns=False, table=None):
         results, errors = _Results(), []
         options = {"hot_tail": hot_tail}
         if hot_tail == "auto" and len(runs) > self.chunk_size:
@@ -168,9 +168,15 @@ class _Remote:
         for i in range(0, len(selected), self.chunk_size):
             chunk = selected[i:i + self.chunk_size]
             body = {"runs": chunk, **options}
-            if columns:
-                data, headers = self._request("/plattli/columns/bundle", dict(body, columns=metrics), binary=True)
-                rows, failures = decode_bundle(data, chunk, metrics, dtype)
+            if columns or table is not None:
+                if table is None:
+                    path = "/plattli/columns/bundle"
+                    body["columns"] = metrics
+                else:
+                    path = "/runs/table"
+                    body.update(table, metrics=metrics)
+                data, headers = self._request(path, body, binary=True)
+                rows, failures = decode_bundle(data, chunk, metrics, dtype, table=table is not None)
             else:
                 body.update(metrics=metrics, include_dtype=True, include_count=index is None,
                             index=-1 if index is None else index)

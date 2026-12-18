@@ -101,7 +101,8 @@ def test_individual_columns_and_archive_stream(tmp_path):
         request(MetricsAPI(db, operations=["runs"]), "GET", files + "a/b", status=404)
 
 
-def test_zip_slot_spans_delivery_and_releases_on_disconnect(tmp_path):
+@pytest.mark.parametrize("path,field", [("/api/plattli/columns/bundle", "columns"), ("/api/runs/table", "metrics")])
+def test_zip_slot_spans_delivery_and_releases_on_disconnect(tmp_path, path, field):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -119,7 +120,7 @@ def test_zip_slot_spans_delivery_and_releases_on_disconnect(tmp_path):
             return request(api, "POST", "/api/plattli/columns/bundle", body)
 
         with pytest.raises(BrokenPipeError):
-            with api.dispatch("POST", "/api/plattli/columns/bundle", body=json.dumps(body).encode()) as response:
+            with api.dispatch("POST", path, body=json.dumps({"runs": ["a"], field: ["loss"]}).encode()) as response:
                 assert response[0] == 200 and api.bulk_slot.locked()
                 second = clients.submit(queued)
                 assert started.wait(5)
@@ -151,3 +152,20 @@ def test_invalid_utf8_does_not_alias_another_id(tmp_path):
         api = MetricsAPI(db)
         for suffix in ("runs?prefix=a%FF", "plattli/files/a%FF", "plattli/columns/values?run=a%FF&column=x"):
             assert request(api, "GET", "/api/" + suffix, status=400)["error"]["code"] == "invalid_request"
+
+
+def test_table_options_and_discovery(tmp_path):
+    (tmp_path / "r").mkdir()
+    (tmp_path / "r/plattli.json").write_text('{"x":{"indices":[],"dtype":"u8"}}')
+    with Metrics(tmp_path, hot_tail_metric_budget=0) as db:
+        api = MetricsAPI(db, prefix="/v1", operations=["run_table"])
+        assert api.describe()["links"]["run_table"] == "/v1/runs/table"
+        assert "vstart" in api.documentation("/runs/table")
+        assert "/runs/table" not in MetricsAPI(db, operations=["runs"]).documentation()
+        body = {"runs": ["r"], "metrics": ["absent"], "hot_tail": "auto"}
+        for invalid in ({"metrics": []}, {"metrics": ["x", "x"]}, {"on": 4}, {"istart": False},
+                        {"vstop": 1}, {"start": 0, "istop": 1}, {"start": []}, {"typo": 1}):
+            request(api, "POST", "/v1/runs/table", {**body, **invalid}, status=400)
+        with api.dispatch("POST", "/v1/runs/table", body=json.dumps(body).encode()) as (status, headers, data):
+            assert status == 200 and data.startswith(b"PK")
+            assert headers["X-Plattli-Hot-Tail"] == "exclude"

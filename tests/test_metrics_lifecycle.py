@@ -20,6 +20,9 @@ def _check_loss(db, steps, values):
     x, y = db.columns(["a"], ["loss"])["a"]["loss"]
     assert x.tolist() == steps
     assert y.tolist() == values
+    x, cols = db.table("a", "loss")["a"]
+    assert x.tolist() == steps
+    assert cols["loss"].tolist() == values
 
 
 def test_append_hot_row(metrics_factory, tmp_path):

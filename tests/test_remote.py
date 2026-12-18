@@ -37,6 +37,19 @@ def test_sample_encoding_and_dtype(metrics_server, tmp_path):
         assert all(e["source"] == url for e in caught.value.errors)
 
 
+def test_table_rejects_nonfinite_json_but_preserves_numeric_nan(metrics_server, tmp_path):
+    for run, value in (("bad", math.nan), ("ok", None)):
+        writer = BulkWriter(tmp_path / run, config={})
+        writer.write(tags=[value], loss=math.nan)
+        writer.finish()
+    with metrics_server(tmp_path) as url, Metrics(url) as db:
+        tables, errors = db.table(["bad", "ok"], ["tags", "loss"], errors="collect")
+        assert [(e["run"], e["code"]) for e in errors] == [("bad", "table_read_failed")]
+        assert list(tables) == ["ok"]
+        assert tables["ok"][1]["tags"].tolist() == [[None]]
+        assert math.isnan(tables["ok"][1]["loss"][0])
+
+
 def test_chunking_preserves_comparison_and_policy(metrics_server, tmp_path):
     for i in range(3):
         path = tmp_path / str(i)
@@ -67,6 +80,12 @@ def test_chunking_preserves_comparison_and_policy(metrics_server, tmp_path):
                     assert batch["2"]["loss"] == (2, 7)
                 else:
                     assert batch["2"] == {}
+        for selection, policy in ((ids, "exclude"), (ids[:2], "include")):
+            tables, errors = db.table(["missing", *selection, ""], "loss", hot_tail="auto", errors="collect")
+            assert list(tables) == list(dict.fromkeys(selection))
+            assert tables.hot_tail == dict.fromkeys(selection, policy)
+            assert [e["run"] for e in errors] == ["missing", ""]
+            assert tables["2"][0].tolist() == ([2] if policy == "include" else [])
         assert db.tail(ids, "loss")["1"]["loss"] == (2, 7, 1)
         assert list(db.info(iter(ids))) == ids[:3]
     with Metrics(url) as db, pytest.raises(RunError) as raised:
@@ -88,6 +107,7 @@ def test_promoted_live_sample_uses_observed_storage(metrics_server, tmp_path):
     (path / "x.values").write_text(json.dumps({"dtype": "i128", "values": {"start": 10**25, "step": 1}}))
     with metrics_server(tmp_path) as url, Metrics(url) as db:
         for dtype in ("storage", "standard"):
+            assert db.table("run", "x", dtype=dtype)["run"][1]["x"].tolist() == [10**25, 10**25 + 1]
             assert db.tail("run", "x", dtype=dtype)["run"]["x"] == (4, 10**25 + 1, 2)
             assert db.values("run", "x", index=0, dtype=dtype)["run"]["x"] == (2, 10**25)
 
@@ -104,6 +124,8 @@ def test_incompatible_server_fails_loudly(monkeypatch):
         monkeypatch.setattr(_Remote, "_request", lambda *a, **kw: (b"<!doctype html>", {}))
         with pytest.raises(RunError, match="Incompatible metrics response"):
             db.columns("r", "loss")
+        with pytest.raises(RunError, match="Incompatible metrics response"):
+            db.table("r", "loss")
 
 
 @pytest.mark.parametrize("encoding", ["gzip", "zstd"])
