@@ -5,6 +5,7 @@ import json
 import math
 from collections.abc import Mapping
 from numbers import Integral, Real
+from types import MappingProxyType
 
 from ._dataset import RunError, _Dataset
 from .reader import Reader, _UnknownMetric, _numpy_dtype
@@ -27,6 +28,27 @@ class _Results(dict):
     def __init__(self):
         super().__init__()
         self.hot_tail = {}
+
+
+class _Resolved:
+    """Ordered IDs with fixed sources. Never retain data or manifest widths."""
+
+    def __init__(self, db, owners):
+        self._db = db
+        self._owners = MappingProxyType(owners)
+
+    def __repr__(self):
+        count = len(self)
+        return f"<{count} resolved run{'s' if count != 1 else ''}>"
+
+    def __contains__(self, run):
+        return run in self._owners
+
+    def __iter__(self):
+        return iter(self._owners)
+
+    def __len__(self):
+        return len(self._owners)
 
 
 def _names(names, *, run_ids=False):
@@ -217,7 +239,27 @@ class Metrics:
         self._check_open()
         if errors not in ("raise", "collect"):
             raise ValueError("errors must be 'raise' or 'collect'")
+        if isinstance(runs, _Resolved):
+            if runs._db is not self:
+                raise ValueError("Runs resolved by a different Metrics client")
+            return runs if self._sources else list(runs)
         return _names(runs, run_ids=True)
+
+    def resolve(self, runs, *, errors="raise"):
+        """Pin runs to their current sources for repeated reads on this client."""
+        ids = list(self._selection(runs, errors))
+        if self._sources:
+            owners, failures = self._sources.read(ids, Metrics._owners)
+        else:
+            owners, failures = self._owners(ids)
+        return _finish(_Resolved(self, owners), failures, errors)
+
+    def _owners(self, runs):
+        if self._remote:
+            # Even an empty manifest confirms ownership. No config required.
+            counts, errors = self._remote.metadata(runs, "metric_count")
+            return _Results.fromkeys(counts, self._source), errors
+        return self._batch(runs, lambda run, reader: (self._source, []), "collect")
 
     def _batch(self, runs, operation, errors, *, hot_tail=None, bulk=False, consume=None):
         runs = self._selection(runs, errors)

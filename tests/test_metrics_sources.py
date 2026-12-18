@@ -184,3 +184,98 @@ def test_sources_read_in_parallel_and_recheck_moves(tmp_path, monkeypatch):
         _run(left / "a", 8)
         with pytest.raises(BatchError, match="ambiguous_run"):
             db.table("a", "loss")
+
+
+def test_resolved_reads_contact_only_the_owner(metrics_server, tmp_path, monkeypatch):
+    a, b = tmp_path / "a", tmp_path / "b"
+    _run(a / "one", 1)
+    _run(b / "two", 2)
+    requests = []
+    original = _remote.urlopen
+
+    def record(request, **kwargs):
+        body = json.loads(request.data)
+        requests.append((request.full_url, body["runs"], body.get("field")))
+        return original(request, **kwargs)
+
+    monkeypatch.setattr(_remote, "urlopen", record)
+    with metrics_server(a) as first, metrics_server(b) as second, Metrics(first, second) as db:
+        empty = db.resolve([])
+        assert db.info(empty) == db.tail(empty, "loss") == {}
+        assert db.columns(empty, "loss") == db.table(empty, "loss") == {}
+        assert not requests
+
+        ids = ["two", "one"]
+        runs = db.resolve(iter(ids + ids))
+        assert list(runs) == ids and len(runs) == 2
+        assert "one" in runs and "missing" not in runs
+        assert repr(runs) == "<2 resolved runs>"
+        assert sorted(requests) == sorted((url + "/runs/info", ids, "metric_count") for url in [first, second])
+        requests.clear()
+        for query in [db.info, db.what_varies, db.values, db.tail, db.columns, db.table]:
+            rows = query(runs) if query in (db.info, db.what_varies) else query(runs, "loss")
+            if query == db.what_varies:
+                assert rows == {"seed": {"two": 2, "one": 1}}
+            else:
+                assert list(rows) == ids
+            assert len(requests) == 2
+            for url, selected, _ in requests:
+                assert selected == (["one"] if url.startswith(first) else ["two"])
+            requests.clear()
+
+
+def test_resolve_pins_only_the_source(metrics_server, tmp_path):
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    _run(local / "r", 1)
+    remote.mkdir()
+    with metrics_server(remote) as url, Metrics(local, url) as db:
+        runs = db.resolve("r")
+        _run(remote / "r", 5)
+        with pytest.raises(BatchError, match="ambiguous_run"):
+            db.resolve(runs)
+        (local / "r/hot.jsonl").write_text('{"step":12,"loss":3}\n')
+        assert db.tail(runs, "loss")["r"]["loss"] == (12, 3, 2)
+        (local / "r").rename(local / "old")
+        with pytest.raises(BatchError, match="run_not_found") as caught:
+            db.info(runs)
+        assert caught.value.errors[0]["source"] == str(local)
+        assert db.tail(db.resolve(runs), "loss")["r"]["loss"] == (9, 6, 2)
+        _run(local / "r", 8)
+        assert db.tail(runs, "loss")["r"]["loss"] == (9, 9, 2)
+
+
+def test_resolve_partial_results_and_source_outage(metrics_server, tmp_path, monkeypatch):
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    _run(local / "ok", 1)
+    _run(local / "dup", 2)
+    _run(remote / "dup", 3)
+    (remote / "broken.plattli").write_bytes(b"broken")
+    with metrics_server(remote) as url:
+        with Metrics(local, url) as db:
+            ids = ["missing", "ok", "dup", "broken"]
+            runs, errors = db.resolve(ids, errors="collect")
+            assert list(runs) == ["ok"]
+            assert [e["code"] for e in errors] == ["run_not_found", "ambiguous_run", "run_read_failed"]
+            with pytest.raises(BatchError) as caught:
+                db.resolve(ids)
+            assert db.info(caught.value.results)["ok"]["config"]["seed"] == 1
+            monkeypatch.setattr(_remote, "urlopen", lambda *a, **kw: pytest.fail("Unexpected HTTP request"))
+            assert db.tail(runs, "loss")["ok"]["loss"] == (9, 2, 2)
+    with Metrics(local) as other:
+        with pytest.raises(ValueError, match="different"):
+            other.info(runs)
+    with pytest.raises(RuntimeError, match="closed"):
+        db.columns(runs, "loss")
+
+
+def test_resolve_empty_manifest_and_recompute_budget(metrics_factory, tmp_path):
+    _run(tmp_path / "r", 1)
+    manifest = tmp_path / "r/plattli.json"
+    original = manifest.read_text()
+    manifest.write_text("{}")
+    (tmp_path / "r/config.json").unlink()
+    with metrics_factory(tmp_path, hot_tail_metric_budget=0) as db:
+        runs = db.resolve("r")
+        assert db.tail(runs, "loss", hot_tail="auto")["r"]["loss"] == (9, 2, 1)
+        manifest.write_text(original)
+        assert db.tail(runs, "loss", hot_tail="auto")["r"]["loss"] == (2, 1, 1)

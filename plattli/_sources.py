@@ -4,7 +4,7 @@ from collections import defaultdict
 
 from ._dataset import RunError
 from ._workers import _Workers
-from .metrics import Metrics, _Results, _is_url
+from .metrics import Metrics, _Resolved, _Results, _is_url
 
 
 class _Sources:
@@ -51,7 +51,14 @@ class _Sources:
                 # A request failure cannot confirm absence on this source.
                 return {}, [dict(source=db._source, run=r, code="request_failed", message=str(exc)) for r in ids]
 
-        jobs = [(db, runs) for db in self.clients if runs]
+        pinned = isinstance(runs, _Resolved)
+        if pinned:
+            groups = defaultdict(list)
+            for run, source in runs._owners.items():
+                groups[source].append(run)
+            jobs = [(db, groups[db._source]) for db in self.clients if db._source in groups]
+        else:
+            jobs = [(db, runs) for db in self.clients if runs]
         answers = defaultdict(list)
         for (db, ids), (rows, errors) in zip(jobs, self.workers.map(read_source, jobs, bulk=bulk)):
             problems = defaultdict(list)
@@ -59,7 +66,7 @@ class _Sources:
                 problems[error["run"]].append(error)
             for run in ids:
                 issues = problems.get(run, [])
-                if issues and "metric" not in issues[0] and issues[0]["code"] == "run_not_found":
+                if not pinned and issues and "metric" not in issues[0] and issues[0]["code"] == "run_not_found":
                     continue
                 answers[run].append((db._source, rows, issues))
 
