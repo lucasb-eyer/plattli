@@ -140,6 +140,14 @@ class TestReaderDtypes(unittest.TestCase):
                                 self.assertEqual(reader.metric("a", vstop=bound)[0].tolist(),
                                                  [i for i, v in rows if v <= bound])
 
+    def test_value_range_on_empty_json_column(self):
+        path = self.make_run({"empty": ("jsonl", [], [])})
+        with plattli.Reader(path) as reader:
+            steps, columns = reader.table(["empty"], on="empty", vstart=0)
+            self.assertEqual(steps.tolist(), [])
+            self.assertEqual(columns["empty"].dtype, object)
+            self.assertEqual(columns["empty"].tolist(), [])
+
     def test_uint64_standard_dtype_follows_selected_values(self):
         for zipped in (False, True):
             for direction in (None, "inc"):

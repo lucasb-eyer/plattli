@@ -763,7 +763,7 @@ class Reader:
             if stop is not None:
                 hot_keep &= hot_steps <= stop
         else:
-            if spec is None:
+            if spec is None or spec["dtype"] == JSONL_DTYPE:
                 return None
             chunks = self._monotonic_value_chunks(name, spec, vstart, vstop, count)
             if chunks is None:
