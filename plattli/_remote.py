@@ -69,7 +69,7 @@ def _check_response(method):
     def call(self, *args, **kwargs):
         try:
             return method(self, *args, **kwargs)
-        except (KeyError, TypeError, ValueError, zipfile.BadZipFile) as exc:
+        except (KeyError, TypeError, ValueError, zipfile.BadZipFile, EOFError, zlib.error) as exc:
             raise RunError("request_failed", f"Incompatible metrics response from {self.url}: {exc}") from exc
     return call
 
@@ -83,6 +83,7 @@ class _Remote:
             raise ValueError("chunk_size must be a positive integer")
         if timeout is not None and (type(timeout) not in (float, int) or timeout <= 0):
             raise ValueError("timeout must be positive or None")
+        self.routed = False
         self.url = url.rstrip("/")
         self.chunk_size = chunk_size
         self.timeout = timeout
@@ -129,19 +130,43 @@ class _Remote:
             body["prefixes"] = sorted(_prefixes(prefixes))
         self._request("/refresh", body)
 
-    @_check_response
-    def metadata(self, runs, field="info"):
+    def _chunks(self, runs, fetch, *args):
         results, errors = _Results(), []
         for i in range(0, len(runs), self.chunk_size):
             chunk = runs[i:i + self.chunk_size]
-            data, _ = self._request("/runs/info", {"runs": chunk, "field": field})
-            for run in chunk:
-                item = data[run]
-                if item["ok"]:
-                    results[run] = item[field]
-                else:
-                    errors.append({"source": self.url, "run": run, **item["error"]})
+            try:
+                rows, failures, policy = fetch(chunk, *args)
+            except RunError as exc:
+                if not self.routed:
+                    raise
+                # Even a request-level run_not_found cannot prove a run is absent.
+                # Keep completed chunks and avoid repeating a timeout for each remaining one.
+                errors.extend(dict(source=self.url, run=run, code="request_failed", message=str(exc))
+                              for run in runs[i:])
+                break
+            results.update(rows)
+            if policy:
+                results.hot_tail.update(dict.fromkeys(rows, policy))
+            errors.extend(failures)
         return results, errors
+
+    def metadata(self, runs, field="info"):
+        return self._chunks(runs, self._metadata, field)
+
+    @_check_response
+    def _metadata(self, chunk, field):
+        results, errors = {}, []
+        data, _ = self._request("/runs/info", {"runs": chunk, "field": field})
+        for run in chunk:
+            item = data[run]
+            if item["ok"]:
+                value = item[field]
+                if field == "metric_count" and (type(value) is not int or value < 0):
+                    raise ValueError("Invalid metric count")
+                results[run] = value
+            else:
+                errors.append({"source": self.url, "run": run, **item["error"]})
+        return results, errors, None
 
     @_check_response
     def what_varies(self, runs):
@@ -155,40 +180,38 @@ class _Remote:
         errors = [{"source": self.url, "run": r, **data["errors"][r]} for r in runs if r in data["errors"]]
         return data["varying"], errors
 
-    @_check_response
     def read(self, runs, metrics, dtype, hot_tail, *, index=None, columns=False, table=None):
-        results, errors = _Results(), []
         options = {"hot_tail": hot_tail}
+        selected, errors = runs, []
         if hot_tail == "auto" and len(runs) > self.chunk_size:
             counts, errors = self.metadata(runs, "metric_count")
             options["hot_metric_count"] = sum(counts.values())
             selected = list(counts)
-        else:
-            selected = runs
-        for i in range(0, len(selected), self.chunk_size):
-            chunk = selected[i:i + self.chunk_size]
-            body = {"runs": chunk, **options}
-            if columns or table is not None:
-                if table is None:
-                    path = "/plattli/columns/bundle"
-                    body["columns"] = metrics
-                else:
-                    path = "/runs/table"
-                    body.update(table, metrics=metrics)
-                data, headers = self._request(path, body, binary=True)
-                rows, failures = decode_bundle(data, chunk, metrics, dtype, table=table is not None)
+        results, failures = self._chunks(selected, self._read, metrics, dtype, options, index, columns, table)
+        if not errors:
+            return results, failures
+        positions = {run: i for i, run in enumerate(runs)}
+        return results, sorted(errors + failures, key=lambda e: positions[e["run"]])
+
+    @_check_response
+    def _read(self, chunk, metrics, dtype, options, index, columns, table):
+        hot_tail = options["hot_tail"]
+        body = {"runs": chunk, **options}
+        if columns or table is not None:
+            if table is None:
+                path = "/plattli/columns/bundle"
+                body["columns"] = metrics
             else:
-                body.update(metrics=metrics, include_dtype=True, include_count=index is None,
-                            index=-1 if index is None else index)
-                data, headers = self._request("/runs/values", body)
-                rows, failures = _samples(data, chunk, metrics, dtype, index)
-            policy = headers.get("X-Plattli-Hot-Tail")
-            if policy not in ("include", "exclude") or hot_tail not in ("auto", policy):
-                raise ValueError("Missing or inconsistent X-Plattli-Hot-Tail")
-            results.update(rows)
-            results.hot_tail.update(dict.fromkeys(rows, policy))
-            errors.extend({"source": self.url, **error} for error in failures)
-        if options.get("hot_metric_count") is not None and errors:
-            positions = {run: i for i, run in enumerate(runs)}
-            errors.sort(key=lambda e: positions[e["run"]])
-        return results, errors
+                path = "/runs/table"
+                body.update(table, metrics=metrics)
+            data, headers = self._request(path, body, binary=True)
+            rows, failures = decode_bundle(data, chunk, metrics, dtype, table=table is not None)
+        else:
+            body.update(metrics=metrics, include_dtype=True, include_count=index is None,
+                        index=-1 if index is None else index)
+            data, headers = self._request("/runs/values", body)
+            rows, failures = _samples(data, chunk, metrics, dtype, index)
+        policy = headers.get("X-Plattli-Hot-Tail")
+        if policy not in ("include", "exclude") or hot_tail not in ("auto", policy):
+            raise ValueError("Missing or inconsistent X-Plattli-Hot-Tail")
+        return rows, [{"source": self.url, **error} for error in failures], policy

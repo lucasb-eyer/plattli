@@ -1,4 +1,6 @@
+import io
 import json
+import zipfile
 
 import pytest
 
@@ -279,3 +281,71 @@ def test_resolve_empty_manifest_and_recompute_budget(metrics_factory, tmp_path):
         assert db.tail(runs, "loss", hot_tail="auto")["r"]["loss"] == (9, 2, 1)
         manifest.write_text(original)
         assert db.tail(runs, "loss", hot_tail="auto")["r"]["loss"] == (2, 1, 1)
+
+
+def test_failed_http_chunk_preserves_completed_reads(metrics_server, tmp_path, monkeypatch):
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    _run(local / "a", 1)
+    _run(remote / "b", 2)
+    _run(local / "c", 3)
+    ids = ["b", "a", "c"]
+    original = _remote.urlopen
+
+    def fail_last(request, **kwargs):
+        if json.loads(request.data)["runs"] == ["c"]:
+            raise TimeoutError("last chunk timed out")
+        return original(request, **kwargs)
+
+    monkeypatch.setattr(_remote, "urlopen", fail_last)
+    with metrics_server(remote) as url, Metrics(local, url, chunk_size=2) as db:
+        for query in [db.info, db.resolve, db.columns, db.tail, db.table]:
+            args = () if query in (db.info, db.resolve) else ("loss",)
+            rows, errors = query(ids, *args, errors="collect")
+            assert list(rows) == ["b", "a"]
+            assert [(e["source"], e["run"], e["code"]) for e in errors] == [(url, "c", "request_failed")]
+        varying, errors = db.what_varies(ids, errors="collect")
+        assert varying == {"seed": {"b": 2, "a": 1}}
+        assert [(e["run"], e["code"]) for e in errors] == [("c", "request_failed")]
+        rows, errors = db.table(ids, "loss", hot_tail="auto", errors="collect")
+        assert rows.hot_tail == {"b": "include", "a": "include"}
+        assert [e["run"] for e in errors] == ["c"]
+        with Metrics(url, chunk_size=2) as single, pytest.raises(RunError, match="timed out"):
+            single.info(ids, errors="collect")
+
+
+def test_corrupt_bundle_metadata_preserves_completed_chunks(metrics_server, tmp_path, monkeypatch):
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    _run(remote / "a", 1)
+    _run(local / "b", 2)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("meta.json", "{}")
+    data = bytearray(buf.getvalue())
+    # Set the first DEFLATE block type to the reserved value.
+    data[data.index(b"meta.json") + len(b"meta.json")] |= 0x06
+    original = _remote._Remote._request
+
+    def corrupt_last(self, path, body, **kwargs):
+        if body["runs"] == ["b"]:
+            return data, {"X-Plattli-Hot-Tail": "include"}
+        return original(self, path, body, **kwargs)
+
+    monkeypatch.setattr(_remote._Remote, "_request", corrupt_last)
+    with metrics_server(remote) as url, Metrics(local, url, chunk_size=1) as db:
+        rows, errors = db.columns(["a", "b"], "loss", errors="collect")
+        assert list(rows) == ["a"]
+        assert [(e["run"], e["code"]) for e in errors] == [("b", "request_failed")]
+        with Metrics(url) as single, pytest.raises(RunError) as caught:
+            single.table("b", "loss")
+        assert caught.value.code == "request_failed"
+
+
+@pytest.mark.parametrize("remote_first", [False, True])
+def test_invalid_id_does_not_depend_on_source_order(metrics_server, tmp_path, remote_first):
+    with metrics_server(tmp_path) as url:
+        pass
+    sources = (url, tmp_path) if remote_first else (tmp_path, url)
+    with Metrics(*sources) as db:
+        rows, errors = db.info("../bad", errors="collect")
+        assert not rows
+        assert [e["code"] for e in errors] == ["invalid_run_id"]

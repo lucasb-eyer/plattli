@@ -2,7 +2,6 @@
 
 from collections import defaultdict
 
-from ._dataset import RunError
 from ._workers import _Workers
 from .metrics import Metrics, _Resolved, _Results, _is_url
 
@@ -15,7 +14,10 @@ class _Sources:
         self.workers = _Workers(min(8, len(roots)) + 1)
         try:
             for root in roots:
-                self.clients.append(Metrics(root, **(http if _is_url(root) else local)))
+                db = Metrics(root, **(http if _is_url(root) else local))
+                if db._remote:
+                    db._remote.routed = True
+                self.clients.append(db)
             if len({db._source for db in self.clients}) != len(self.clients):
                 raise ValueError("Expected distinct metric sources")
         except BaseException:
@@ -43,14 +45,6 @@ class _Sources:
 
     def read(self, runs, query, *, bulk=False):
         """Use the actual query as the ownership check, including bulk reads."""
-        def read_source(job):
-            db, ids = job
-            try:
-                return query(db, ids)
-            except RunError as exc:
-                # A request failure cannot confirm absence on this source.
-                return {}, [dict(source=db._source, run=r, code="request_failed", message=str(exc)) for r in ids]
-
         pinned = isinstance(runs, _Resolved)
         if pinned:
             groups = defaultdict(list)
@@ -60,7 +54,7 @@ class _Sources:
         else:
             jobs = [(db, runs) for db in self.clients if runs]
         answers = defaultdict(list)
-        for (db, ids), (rows, errors) in zip(jobs, self.workers.map(read_source, jobs, bulk=bulk)):
+        for (db, ids), (rows, errors) in zip(jobs, self.workers.map(lambda job: query(*job), jobs, bulk=bulk)):
             problems = defaultdict(list)
             for error in errors:
                 problems[error["run"]].append(error)
@@ -81,7 +75,8 @@ class _Sources:
                 blocked = [e for _, _, issues in replies for e in issues
                            if "metric" not in e and e["code"] != "table_read_failed"]
                 if blocked:
-                    failures.extend(blocked[:1] if blocked[0]["code"] == "invalid_run_id" else blocked)
+                    invalid = [e for e in blocked if e["code"] == "invalid_run_id"]
+                    failures.extend(invalid[:1] or blocked)
                 else:
                     sources = ", ".join(source for source, _, _ in replies)
                     failures.append(dict(source=sources, run=run, code="ambiguous_run",
