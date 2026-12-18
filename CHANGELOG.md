@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.26.1
+
+- Fixed step ranges that could wrap around with unsigned NumPy bounds
+  or overflow with very large integers.
+- Value ranges now select the same rows in full scans, binary searches
+  and live data, even near float32 boundaries or above `2**53`.
+- Filtering an empty JSON column by value now returns an empty result.
+
 ## 0.26.0
 
 - Added `plattli-serve --dataset /experiments` to serve runs over HTTP.
