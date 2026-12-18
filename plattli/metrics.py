@@ -43,6 +43,10 @@ def _names(names, *, run_ids=False):
     return list(result)
 
 
+def _is_url(root):
+    return isinstance(root, str) and root.startswith(("http://", "https://"))
+
+
 def _check_hot_tail(hot_tail):
     if hot_tail not in ("include", "exclude", "auto"):
         raise ValueError("hot_tail must be 'include', 'exclude' or 'auto'")
@@ -118,22 +122,35 @@ def _finish(results, failures, errors):
 
 
 class Metrics:
-    """Query a dataset by exact run ID. Listing and refreshing are optional."""
+    """Query local or remote datasets by run ID. Listing and refreshing are optional."""
 
-    def __init__(self, root=None, *, roots=None, hidden_roots=(), max_depth=2, exclude=(),
+    def __init__(self, root=None, *sources, roots=None, hidden_roots=(), max_depth=2, exclude=(),
                  hide_prefixes=(), workers=8, hot_tail_metric_budget=4096, chunk_size=256, timeout=60):
         self._closed = False
         self._remote = None
-        if isinstance(root, str) and root.startswith(("http://", "https://")):
-            if (roots is not None or hidden_roots or exclude or hide_prefixes or max_depth != 2
-                    or workers != 8 or hot_tail_metric_budget != 4096):
-                raise ValueError("Configure dataset and worker options on the server")
+        self._sources = None
+        paths = (root, *sources)
+        if not any(map(_is_url, paths)) and (chunk_size != 256 or timeout != 60):
+            raise ValueError("chunk_size and timeout are only available for HTTP")
+        if all(map(_is_url, paths)) and (roots is not None or hidden_roots or exclude or hide_prefixes
+                                        or max_depth != 2 or workers != 8 or hot_tail_metric_budget != 4096):
+            raise ValueError("Configure dataset and worker options on the server")
+        if sources:
+            from ._sources import _Sources
+
+            if roots is not None or hidden_roots:
+                raise ValueError("Use roots and hidden_roots only for a single local dataset")
+            local = dict(max_depth=max_depth, workers=workers, hot_tail_metric_budget=hot_tail_metric_budget,
+                         exclude=exclude if isinstance(exclude, str) else tuple(exclude),
+                         hide_prefixes=hide_prefixes if isinstance(hide_prefixes, str) else tuple(hide_prefixes))
+            self._sources = _Sources(paths, local, dict(chunk_size=chunk_size, timeout=timeout))
+            return
+        if _is_url(root):
             from ._remote import _Remote
 
             self._remote = _Remote(root, chunk_size, timeout)
+            self._source = self._remote.url
             return
-        if chunk_size != 256 or timeout != 60:
-            raise ValueError("chunk_size and timeout are only available for HTTP")
 
         if (not isinstance(hot_tail_metric_budget, int) or isinstance(hot_tail_metric_budget, bool)
                 or hot_tail_metric_budget < 0):
@@ -152,7 +169,9 @@ class Metrics:
 
     def close(self):
         self._closed = True
-        if self._remote is None:
+        if self._sources:
+            self._sources.close()
+        elif self._remote is None:
             self._dataset.close()
 
     def _check_open(self):
@@ -162,6 +181,8 @@ class Metrics:
     def runs(self, prefix=None, *, include_hidden=False):
         """List sorted IDs under a path prefix, scanning visible roots on first use."""
         self._check_open()
+        if self._sources:
+            return self._sources.runs(prefix, include_hidden)
         if self._remote:
             return self._remote.runs(prefix, include_hidden)
         return self._dataset.runs(prefix, include_hidden)
@@ -169,6 +190,8 @@ class Metrics:
     def refresh(self, prefixes=None):
         """Rescan the visible listing, optionally limiting it to selected subtrees."""
         self._check_open()
+        if self._sources:
+            return self._sources.refresh(prefixes)
         if self._remote:
             return self._remote.refresh(prefixes)
         self._dataset.refresh(prefixes)
@@ -235,18 +258,22 @@ class Metrics:
                 failures.append({"source": self._source, "run": run, **problem})
         return results, failures
 
+    def _metadata(self, runs, field):
+        if self._sources:
+            return self._sources.read(runs, lambda db, ids: db._metadata(ids, field))
+        if self._remote:
+            return self._remote.metadata(runs, field)
+        return self._batch(runs, _info if field == "info" else _config, "collect")
+
     def info(self, runs, *, errors="raise"):
         """Return fresh configs, metric names, approximate rows and manifest metadata."""
-        if self._remote:
-            return _finish(*self._remote.metadata(self._selection(runs, errors)), errors)
-        results, failures = self._batch(runs, _info, errors)
-        return _finish(results, failures, errors)
+        return _finish(*self._metadata(self._selection(runs, errors), "info"), errors)
 
     def what_varies(self, runs, *, errors="raise"):
         """Map differing top-level config fields to runs where each field is present."""
         if self._remote:
             return _finish(*self._remote.what_varies(self._selection(runs, errors)), errors)
-        configs, failures = self._batch(runs, _config, errors)
+        configs, failures = self._metadata(self._selection(runs, errors), "config")
         return _finish(_varying(configs), failures, errors)
 
     def _should_reopen(self, run, reader, exc):
@@ -259,6 +286,10 @@ class Metrics:
         _check_hot_tail(hot_tail)
         dtype = _dtype(dtype)
         names = _names(metrics)
+        if self._sources:
+            def query(db, ids):
+                return db._metrics(ids, names, operation, dtype, "collect", hot_tail, bulk=bulk, **kwargs)
+            return _finish(*self._sources.read(self._selection(runs, errors), query, bulk=bulk), errors)
         if self._remote:
             selected = self._selection(runs, errors)
             index = int(kwargs["idx"]) if "idx" in kwargs else None
@@ -315,6 +346,10 @@ class Metrics:
             dtype = {name: _dtype(value) for name, value in dtype.items()}
         else:
             dtype = _dtype(dtype)
+        if self._sources:
+            def query(db, ids):
+                return db.table(ids, names, **options, dtype=dtype, hot_tail=hot_tail, errors="collect")
+            return _finish(*self._sources.read(self._selection(runs, errors), query, bulk=True), errors)
         if self._remote:
             selected = self._selection(runs, errors)
             return _finish(*self._remote.read(selected, names, dtype, hot_tail, table=options), errors)

@@ -159,7 +159,7 @@ class MetricsAPI:
     def __init__(self, db, *, prefix="/api", operations=None):
         if not isinstance(prefix, str) or not re.fullmatch(r"(/[A-Za-z0-9_-]+)+", prefix):
             raise ValueError("Expected an absolute API prefix such as /api")
-        if db._remote:
+        if db._remote or db._sources:
             raise ValueError("MetricsAPI requires a local dataset")
         self.db = db
         self.bulk_slot = threading.Lock()
