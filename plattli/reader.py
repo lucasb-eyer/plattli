@@ -1453,7 +1453,7 @@ class Reader:
         omitted names use "standard". Conversion follows alignment and selection.
         Steps always remain uint32.
         """
-        names = tuple(names)
+        names = (names,) if isinstance(names, str) else tuple(names)
         if not names:
             raise ValueError(f"table() needs at least one metric name in run {self._run_name}")
         if isinstance(dtype, Mapping):
@@ -1469,6 +1469,9 @@ class Reader:
     @_retry_stale_manifest
     def _table_storage(self, names, on, start, stop, istart, istop, vstart, vstop):
         kind = self._selector_kind(start, stop, istart, istop, vstart, vstop)
+        if on == "step" and kind == "position" and len(names) == 1:
+            # No intersection can change the row positions. Seek directly.
+            on = names[0]
         if on == "step":
             if kind == "value":
                 raise ValueError("vstart/vstop need a metric as the `on` column")

@@ -384,6 +384,11 @@ class TestReader(unittest.TestCase):
                 steps, cols = r.table(["loss", "acc"], start=3, stop=8)
                 self.assertEqual(steps.tolist(), [3, 6])
 
+                with mock.patch.object(r, "_metric_full", side_effect=AssertionError("full read")):
+                    steps, cols = r.table("loss", istart=-3, istop=-1)
+                    self.assertEqual(steps.tolist(), [9, 10])
+                    self.assertEqual(cols["loss"].tolist(), [9., 10.])
+
                 steps, cols = r.table(["loss", "acc"], istart=-2)
                 self.assertEqual(steps.tolist(), [6, 9])
 
